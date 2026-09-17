@@ -1,0 +1,2 @@
+# Install the project and the dependencies declared in pyproject.toml.
+-e .

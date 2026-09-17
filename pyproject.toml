@@ -1,0 +1,22 @@
+[project]
+name = "house1103bot"
+version = "0.1.0"
+requires-python = ">=3.14"
+dependencies = [
+    "aiogram>=3.20,<4",
+    "aiosqlite>=0.21,<1",
+    "beautifulsoup4>=4.13,<5",
+    "playwright>=1.58,<2",
+    "python-dotenv>=1,<2",
+    "aiohttp-socks>=0.10,<1",
+]
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["housekg*", "bot*", "db*"]
+
+[tool.setuptools]
+py-modules = ["main", "scheduler", "config"]

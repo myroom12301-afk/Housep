@@ -1,0 +1,122 @@
+import json
+from pathlib import Path
+
+import aiosqlite
+
+from .models import Listing, MAX_AGE_SECONDS
+from .parser import search_url
+
+
+class HouseStore:
+    """Separate tables: Lalaper's seven-day seen_ads cleanup cannot erase these IDs."""
+
+    def __init__(self, path: str | Path):
+        self.path = str(path)
+        self.connection: aiosqlite.Connection | None = None
+
+    async def __aenter__(self):
+        self.connection = await aiosqlite.connect(self.path)
+        self.connection.row_factory = aiosqlite.Row
+        await self.connection.executescript("""
+            PRAGMA foreign_keys = ON;
+            PRAGMA busy_timeout = 5000;
+            CREATE TABLE IF NOT EXISTS house_trackers (
+                id TEXT PRIMARY KEY,
+                url TEXT NOT NULL,
+                is_initialized INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS house_seen_ads (
+                tracker_id TEXT NOT NULL REFERENCES house_trackers(id),
+                ad_id TEXT NOT NULL,
+                first_seen REAL NOT NULL,
+                last_seen REAL NOT NULL,
+                payload TEXT NOT NULL,
+                status TEXT NOT NULL CHECK (
+                    status IN ('baseline', 'waiting', 'pending', 'ignored', 'sent')
+                ),
+                PRIMARY KEY (tracker_id, ad_id)
+            );
+        """)
+        await self.connection.commit()
+        return self
+
+    async def __aexit__(self, *args):
+        await self.connection.close()
+        self.connection = None
+
+    async def tracker(self, tracker_id: str, url: str) -> bool:
+        url = search_url(url)
+        await self.connection.execute(
+            "INSERT OR IGNORE INTO house_trackers(id, url) VALUES (?, ?)", (tracker_id, url)
+        )
+        await self.connection.commit()
+        async with self.connection.execute(
+            "SELECT * FROM house_trackers WHERE id = ?", (tracker_id,)
+        ) as cursor:
+            row = await cursor.fetchone()
+        if row["url"] != url:
+            raise ValueError("URL трекера изменился: создайте новый tracker_id для новой выдачи")
+        return bool(row["is_initialized"])
+
+    async def records(self, tracker_id: str) -> dict[str, dict]:
+        async with self.connection.execute(
+            "SELECT * FROM house_seen_ads WHERE tracker_id = ?", (tracker_id,)
+        ) as cursor:
+            return {row["ad_id"]: dict(row) for row in await cursor.fetchall()}
+
+    async def save_scan(self, tracker_id: str, items: list[Listing], now: float):
+        """Commit the complete scan and initialization together, before sending."""
+        await self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            async with self.connection.execute(
+                "SELECT is_initialized FROM house_trackers WHERE id = ?", (tracker_id,)
+            ) as cursor:
+                tracker = await cursor.fetchone()
+            initialized = bool(tracker[0])
+            await self.connection.execute(
+                "UPDATE house_seen_ads SET status = 'ignored' "
+                "WHERE tracker_id = ? AND status = 'waiting' AND first_seen < ?",
+                (tracker_id, now - MAX_AGE_SECONDS),
+            )
+            existing = await self.records(tracker_id)
+            for item in items:
+                previous = existing.get(item.id)
+                if previous and previous["status"] in {"baseline", "ignored", "sent"}:
+                    status = previous["status"]
+                elif not initialized:
+                    status = "baseline"
+                elif item.published_earliest is None:
+                    status = "waiting"
+                else:
+                    status = "pending" if item.is_fresh(now) else "ignored"
+                await self.connection.execute("""
+                    INSERT INTO house_seen_ads
+                        (tracker_id, ad_id, first_seen, last_seen, payload, status)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (tracker_id, ad_id) DO UPDATE SET
+                        last_seen = excluded.last_seen,
+                        payload = excluded.payload,
+                        status = excluded.status
+                """, (tracker_id, item.id, now, item.fetched_at,
+                      json.dumps(item.to_dict(), ensure_ascii=False), status))
+            await self.connection.execute(
+                "UPDATE house_trackers SET is_initialized = 1 WHERE id = ?", (tracker_id,)
+            )
+            await self.connection.commit()
+        except BaseException:
+            await self.connection.rollback()
+            raise
+
+    async def pending(self, tracker_id: str) -> list[Listing]:
+        async with self.connection.execute(
+            "SELECT payload FROM house_seen_ads WHERE tracker_id = ? AND status = 'pending'",
+            (tracker_id,),
+        ) as cursor:
+            return [Listing(**json.loads(row[0])) for row in await cursor.fetchall()]
+
+    async def set_status(self, tracker_id: str, ad_id: str, status: str):
+        await self.connection.execute(
+            "UPDATE house_seen_ads SET status = ? WHERE tracker_id = ? AND ad_id = ?",
+            (status, tracker_id, ad_id),
+        )
+        await self.connection.commit()
