@@ -36,6 +36,12 @@ class HouseStore:
                 ),
                 PRIMARY KEY (tracker_id, ad_id)
             );
+            CREATE TABLE IF NOT EXISTS house_publications (
+                ad_id TEXT PRIMARY KEY,
+                published_text TEXT NOT NULL,
+                published_earliest REAL NOT NULL,
+                published_latest REAL NOT NULL
+            );
         """)
         await self.connection.commit()
         return self
@@ -64,6 +70,20 @@ class HouseStore:
         ) as cursor:
             return {row["ad_id"]: dict(row) for row in await cursor.fetchall()}
 
+    async def publications(self, ad_ids: list[str]) -> dict[str, dict]:
+        result = {}
+        identifiers = list(dict.fromkeys(ad_ids))
+        for start in range(0, len(identifiers), 500):
+            batch = identifiers[start:start + 500]
+            placeholders = ','.join('?' for _ in batch)
+            async with self.connection.execute(
+                f"SELECT * FROM house_publications WHERE ad_id IN ({placeholders})", batch,
+            ) as cursor:
+                for row in await cursor.fetchall():
+                    values = dict(row)
+                    result[values.pop('ad_id')] = values
+        return result
+
     async def save_scan(self, tracker_id: str, items: list[Listing], now: float):
         """Commit the complete scan and initialization together, before sending."""
         await self.connection.execute("BEGIN IMMEDIATE")
@@ -80,6 +100,19 @@ class HouseStore:
             )
             existing = await self.records(tracker_id)
             for item in items:
+                if (
+                    item.published_earliest is not None
+                    and item.published_latest is not None
+                    and item.published_earliest <= item.published_latest <= now
+                ):
+                    # Absolute bounds survive restarts and remain old as time
+                    # passes. No tracker or notification status is shared.
+                    await self.connection.execute("""
+                        INSERT OR IGNORE INTO house_publications
+                            (ad_id, published_text, published_earliest, published_latest)
+                        VALUES (?, ?, ?, ?)
+                    """, (item.id, item.published_text,
+                          item.published_earliest, item.published_latest))
                 previous = existing.get(item.id)
                 if previous and previous["status"] in {"baseline", "ignored", "sent"}:
                     status = previous["status"]

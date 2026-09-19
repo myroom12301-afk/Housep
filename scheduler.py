@@ -9,6 +9,7 @@ from bot import messages as msg, keyboards as kb
 from bot.notices import payment_to_admin, request_to_admin, decision_to_user
 from db.database import BISHKEK
 from housekg.monitor import HouseMonitor
+from housekg.cache import CachedHouseParser, CycleCache
 from housekg.parser import HouseParser
 from housekg.storage import HouseStore
 from housekg.telegram import telegram_notifier
@@ -52,9 +53,12 @@ async def check_loop(bot, repo, settings, playwright, health):
     try:
         async with HouseStore(settings.db) as store:
             while True:
+                cycle_started = time.monotonic()
                 health.beat()
                 trackers = await repo.active_trackers()
+                logger.info("Начало обхода: трекеров=%s, интервал=%g мин", len(trackers), settings.interval)
                 successes = 0
+                cache = CycleCache()
                 for tracker in trackers:
                     health.beat()
                     try:
@@ -62,6 +66,7 @@ async def check_loop(bot, repo, settings, playwright, health):
                             async with asyncio.timeout(60):
                                 browser = await playwright.chromium.launch(headless=True, channel=settings.browser_channel)
                         parser = HouseParser(browser, pages=settings.pages, progress=health.beat)
+                        parser = CachedHouseParser(parser, store, cache)
                         result = await check_tracker(bot, repo, HouseMonitor(parser, store), tracker)
                         successes += 1
                         logger.info("Трекер #%s: %s", tracker['id'], result)
@@ -78,7 +83,15 @@ async def check_loop(bot, repo, settings, playwright, health):
                     await notify_admin(bot, settings, "✅ Проверка House.kg восстановилась.")
                     alerted = False
                 health.beat()
-                await asyncio.sleep(settings.interval*60)
+                elapsed = time.monotonic() - cycle_started
+                logger.info(
+                    "Кеш обхода: повторных поисков=%d, карточек из кеша=%d, карточек к загрузке=%d",
+                    cache.search_hits, cache.detail_hits, cache.detail_loads,
+                )
+                delay = max(0, settings.interval * 60 - elapsed)
+                logger.info("Обход завершён за %.1f с; следующий через %.1f с", elapsed, delay)
+                # Count the interval from the cycle start; never overlap scans.
+                await asyncio.sleep(delay)
     finally:
         if browser:
             try:

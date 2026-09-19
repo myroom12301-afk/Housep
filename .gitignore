@@ -6,6 +6,7 @@ __pycache__/
 .idea/
 *.log
 assets/payment-qr.*
+/qr.jpeg
 *.db
 *.sqlite
 *.sqlite3
@@ -14,3 +15,5 @@ assets/payment-qr.*
 .housekg-inspect/
 *.egg-info/
 build/
+dist/
+backups/

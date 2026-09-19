@@ -1,0 +1,40 @@
+name: houseradar
+
+services:
+  bot:
+    build:
+      context: .
+      target: runtime
+    image: houseradar:local
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+    shm_size: 1gb
+    environment:
+      DB_PATH: /data/housekg.db
+      BROWSER_CHANNEL: ""
+    volumes:
+      # Mount the file as-is: python-dotenv reads multiline payment instructions.
+      - type: bind
+        source: ./.env
+        target: /app/.env
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./assets
+        target: /app/assets
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: volume
+        source: data
+        target: /data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  data:

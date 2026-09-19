@@ -122,6 +122,17 @@ class HtmlTests(unittest.TestCase):
         self.assertNotIn("<tracker>", text)
         self.assertIn("Дом &lt;b&gt; &amp; квартира", text)
 
+    def test_category_search_urls_preserve_owner_filter_sort_and_pagination(self):
+        for deal in ('kupit', 'snyat'):
+            for category in ('kvartiru', 'komnatu', 'dom', 'dachu', 'uchastok',
+                             'parking-garaj', 'kommercheskaia-nedvijimost'):
+                with self.subTest(deal=deal, category=category):
+                    url = f'https://www.house.kg/{deal}-{category}?region=1&is_owner=1&sort_by=created_date+desc'
+                    self.assertEqual(search_url(url, 8), url + '&page=8')
+        for path in ('/kupit-unknown', '/snyatanything', '/kupit-kvartirux', '/login/'):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                search_url('https://www.house.kg' + path)
+
 
 class BrowserTests(unittest.IsolatedAsyncioTestCase):
     async def fetch_short_search(self, pages):
@@ -140,7 +151,7 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
             async def content(self):
                 return pages[len(visited)-1]
 
-        context = SimpleNamespace(new_page=AsyncMock(return_value=Page()), close=AsyncMock())
+        context = SimpleNamespace(new_page=AsyncMock(return_value=Page()), close=AsyncMock(), route=AsyncMock())
         browser = SimpleNamespace(new_context=AsyncMock(return_value=context))
         result = await HouseParser(browser, delay=0).fetch_listings(URL)
         context.close.assert_awaited_once()
@@ -189,7 +200,7 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
                 soup.select_one(".pagination .active a")["href"] = self.url
                 return str(soup)
 
-        context = SimpleNamespace(new_page=AsyncMock(return_value=Page()), close=AsyncMock())
+        context = SimpleNamespace(new_page=AsyncMock(return_value=Page()), close=AsyncMock(), route=AsyncMock())
         browser = SimpleNamespace(new_context=AsyncMock(return_value=context))
         result = await HouseParser(browser, delay=0).fetch_listings(URL)
         self.assertEqual(visited, [search_url(URL, n) for n in range(1, 9)])

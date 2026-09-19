@@ -52,7 +52,7 @@ def load_settings(env_file: Path = DEFAULT_ENV_FILE) -> Settings:
     values = {**dotenv_values(env_file), **os.environ}
     try:
         pages = int(values.get("HOUSE_PAGES") or PAGES_TO_CHECK)
-        interval = float(values.get("CHECK_INTERVAL_MINUTES") or 5)
+        interval = float(values.get("CHECK_INTERVAL_MINUTES") or 10)
         admin_id = int(values.get("ADMIN_ID") or 0)
         prices = {key: int(values.get(key) or default) for key, default in {
             "SUBSCRIPTION_PRICE": 1500, "EXTRA_SLOT_PRICE_4_5": 1000,

@@ -1,6 +1,7 @@
 import asyncio
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,7 +21,7 @@ from housekg.config import Settings
 from housekg.models import Listing
 from housekg.monitor import HouseMonitor
 from housekg.storage import HouseStore
-from scheduler import check_tracker, send_reminders
+from scheduler import check_loop, check_tracker, send_reminders
 from bot.notices import payment_to_admin
 
 
@@ -189,6 +190,15 @@ class ProductTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(user['subscription_until'], '2026-12-19')
         self.assertEqual(user['extra_trackers'], 2)
 
+    async def test_multiline_admin_addtracker_with_category_and_owner_filter(self):
+        await self.paid_user(7738297115)
+        url = 'https://www.house.kg/kupit-kvartiru?region=1&is_owner=1&sort_by=created_date+desc'
+        await self.message(999, f'/addtracker 7738297115\n{url} квартиры от овнеров')
+        trackers = await self.repo.get_trackers(7738297115)
+        self.assertEqual(len(trackers), 1)
+        self.assertEqual(trackers[0]['house_url'], url + '&page=1')
+        self.assertEqual(trackers[0]['name'], 'квартиры от овнеров')
+
     async def test_slot_price_tiers_and_forged_old_slot_total(self):
         await self.paid_user()
         await self.repo.add_extra(10)  # Four slots now; callback pretends three.
@@ -336,6 +346,41 @@ class ProductTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result.notified, 1)
             fake_bot.send_message.assert_awaited_once()
             self.assertEqual(fake_bot.send_message.await_args.args[0], 10)
+
+    async def assert_cycle_wait(self, scan_duration, expected_delay):
+        await self.paid_user()
+        await self.repo.add_tracker(10, 'Flat', 'https://www.house.kg/snyat')
+        settings = replace(self.settings, interval=10)
+        elapsed = 0
+        sleeps = []
+        browser = SimpleNamespace(close=AsyncMock())
+        playwright = SimpleNamespace(chromium=SimpleNamespace(launch=AsyncMock(return_value=browser)))
+
+        async def scan(*args):
+            nonlocal elapsed
+            elapsed += scan_duration
+
+        async def sleep(delay):
+            nonlocal elapsed
+            sleeps.append(delay)
+            elapsed += delay
+            if len(sleeps) == 2:
+                raise asyncio.CancelledError
+
+        with patch('scheduler.time', SimpleNamespace(monotonic=lambda: elapsed)), \
+             patch('scheduler.check_tracker', side_effect=scan), \
+             patch('scheduler.asyncio.sleep', side_effect=sleep):
+            with self.assertRaises(asyncio.CancelledError):
+                await check_loop(SimpleNamespace(), self.repo, settings, playwright,
+                                 SimpleNamespace(beat=lambda: None))
+        self.assertEqual(sleeps, [2, expected_delay])
+        browser.close.assert_awaited_once()
+
+    async def test_scheduler_counts_ten_minutes_from_start_of_cycle(self):
+        await self.assert_cycle_wait(scan_duration=37, expected_delay=561)
+
+    async def test_scheduler_long_cycle_does_not_add_another_interval(self):
+        await self.assert_cycle_wait(scan_duration=650, expected_delay=0)
 
 
 if __name__ == '__main__':

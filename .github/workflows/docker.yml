@@ -1,0 +1,30 @@
+name: Docker checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Compose configuration without real credentials
+        run: |
+          cp .env.example .env
+          printf '\nBOT_TOKEN=123456:TEST_TOKEN_FOR_LOCAL_TESTS_ONLY\nADMIN_ID=1\nPAYMENT_DETAILS=Offline-test\n' >> .env
+          docker compose config --quiet
+      - name: Build and test Python, Chromium and SQLite
+        run: docker build --target test --tag houseradar:test .
+      - name: Build runtime image and check CLI
+        run: |
+          docker compose build
+          docker run --rm --init houseradar:local --help
+      - name: Check mounted configuration and persistent storage without Telegram
+        run: docker compose run --rm --no-deps --entrypoint python bot /app/docker/preflight.py

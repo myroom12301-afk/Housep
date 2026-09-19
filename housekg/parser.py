@@ -6,12 +6,20 @@ from dataclasses import replace
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 from bs4 import BeautifulSoup, Tag
-from playwright.async_api import Browser
+from playwright.async_api import Browser, Route
 
 from .models import Listing, PAGES_TO_CHECK
 
 logger = logging.getLogger(__name__)
 BASE_URL = "https://www.house.kg"
+
+
+async def _filter_resources(route: Route):
+    # Photo URLs remain in the DOM and can still be sent to Telegram.
+    if route.request.resource_type in {"image", "font", "media"}:
+        await route.abort()
+    else:
+        await route.continue_()
 
 
 class ParseError(ValueError):
@@ -31,8 +39,13 @@ def normalize_url(url: str) -> str:
 
 def search_url(url: str, page: int = 1) -> str:
     parts = urlsplit(normalize_url(url))
-    if not re.fullmatch(r"/(?:snyat|kupit)(?:/[^?#]*)?", parts.path):
-        raise ValueError("Нужна ссылка на выдачу /snyat или /kupit с фильтрами")
+    # House.kg uses category routes as well as the general buy/rent searches.
+    # These slugs are linked from the site's search navigation.
+    if not re.fullmatch(
+        r"/(?:snyat|kupit)(?:-(?:kvartiru|komnatu|dom|dachu|uchastok|"
+        r"parking-garaj|kommercheskaia-nedvijimost))?(?:/[^?#]*)?", parts.path
+    ):
+        raise ValueError("Нужна ссылка на поиск House.kg: например /kupit-kvartiru или /snyat с фильтрами")
     if page < 1:
         raise ValueError("Номер страницы должен быть положительным")
     # Preserve repeated/blank filters, replacing only pagination.
@@ -231,8 +244,11 @@ class HouseParser:
 
     async def fetch_listings(self, url: str) -> list[Listing]:
         urls = [search_url(url, number) for number in range(1, self.pages + 1)]
-        context = await self.browser.new_context(locale="ru-RU", timezone_id="Asia/Bishkek")
+        context = await self.browser.new_context(
+            locale="ru-RU", timezone_id="Asia/Bishkek", service_workers="block",
+        )
         try:
+            await context.route("**/*", _filter_resources)
             page = await context.new_page()
             by_id: dict[str, Listing] = {}
             for number, page_url in enumerate(urls, 1):
@@ -254,8 +270,11 @@ class HouseParser:
     async def enrich(self, listings: list[Listing]) -> list[Listing]:
         if not listings:
             return []
-        context = await self.browser.new_context(locale="ru-RU", timezone_id="Asia/Bishkek")
+        context = await self.browser.new_context(
+            locale="ru-RU", timezone_id="Asia/Bishkek", service_workers="block",
+        )
         try:
+            await context.route("**/*", _filter_resources)
             page = await context.new_page()
             result = []
             for item in listings:
