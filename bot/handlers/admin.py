@@ -45,9 +45,9 @@ async def commands(message, repo, settings, bot):
             await message.answer("Новых заявок нет.")
         for item in items[:20]:
             if command == 'payments':
-                await payment_to_admin(bot, repo, settings, item)
+                await payment_to_admin(bot, repo, settings, item, force=True)
             else:
-                await request_to_admin(bot, repo, settings, item)
+                await request_to_admin(bot, repo, settings, item, force=True)
         if len(items) > 20:
             await message.answer(f"Показаны первые 20 из {len(items)}. После обработки повторите команду.")
         return

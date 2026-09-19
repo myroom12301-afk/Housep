@@ -10,9 +10,9 @@ from bot.notices import payment_to_admin, request_to_admin, decision_to_user
 from db.database import BISHKEK
 from housekg.monitor import HouseMonitor
 from housekg.cache import CachedHouseParser, CycleCache
-from housekg.parser import HouseParser
+from housekg.parser import HouseParser, SiteUnavailable
 from housekg.storage import HouseStore
-from housekg.telegram import telegram_notifier
+from housekg.telegram import DeliveryState, telegram_notifier
 
 logger = logging.getLogger(__name__)
 
@@ -32,8 +32,8 @@ async def notify_admin(bot, settings, text):
         logger.warning("Не удалось доставить служебное сообщение администратору")
 
 
-async def check_tracker(bot, repo, monitor, tracker):
-    sender = telegram_notifier(bot, tracker['user_id'], tracker['name'])
+async def check_tracker(bot, repo, monitor, tracker, delivery=None):
+    sender = telegram_notifier(bot, tracker['user_id'], tracker['name'], state=delivery)
 
     async def authorized_send(item):
         # Membership can expire or the user can pause/delete while pages load.
@@ -50,6 +50,7 @@ async def check_loop(bot, repo, settings, playwright, health):
     browser = None
     failures = 0
     alerted = False
+    delivery = DeliveryState()
     try:
         async with HouseStore(settings.db) as store:
             while True:
@@ -59,6 +60,7 @@ async def check_loop(bot, repo, settings, playwright, health):
                 logger.info("Начало обхода: трекеров=%s, интервал=%g мин", len(trackers), settings.interval)
                 successes = 0
                 cache = CycleCache()
+                cooldown_until = 0
                 for tracker in trackers:
                     health.beat()
                     try:
@@ -67,9 +69,13 @@ async def check_loop(bot, repo, settings, playwright, health):
                                 browser = await playwright.chromium.launch(headless=True, channel=settings.browser_channel)
                         parser = HouseParser(browser, pages=settings.pages, progress=health.beat)
                         parser = CachedHouseParser(parser, store, cache)
-                        result = await check_tracker(bot, repo, HouseMonitor(parser, store), tracker)
+                        result = await check_tracker(bot, repo, HouseMonitor(parser, store), tracker, delivery)
                         successes += 1
                         logger.info("Трекер #%s: %s", tracker['id'], result)
+                    except SiteUnavailable as error:
+                        cooldown_until = time.monotonic() + error.retry_after
+                        logger.warning("Обход приостановлен: %s", error)
+                        break
                     except Exception:
                         logger.exception("Ошибка трекера #%s; повтор в следующем цикле", tracker['id'])
                     health.beat()
@@ -89,9 +95,18 @@ async def check_loop(bot, repo, settings, playwright, health):
                     cache.search_hits, cache.detail_hits, cache.detail_loads,
                 )
                 delay = max(0, settings.interval * 60 - elapsed)
+                delay = max(delay, cooldown_until - time.monotonic())
                 logger.info("Обход завершён за %.1f с; следующий через %.1f с", elapsed, delay)
                 # Count the interval from the cycle start; never overlap scans.
-                await asyncio.sleep(delay)
+                if cooldown_until:
+                    # A deliberate server-requested pause is healthy. Keep the
+                    # watchdog alive, but issue no more site requests meanwhile.
+                    deadline = time.monotonic() + delay
+                    while (remaining := deadline - time.monotonic()) > 0:
+                        health.beat()
+                        await asyncio.sleep(min(30, remaining))
+                else:
+                    await asyncio.sleep(delay)
     finally:
         if browser:
             try:

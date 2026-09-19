@@ -1,8 +1,10 @@
 import asyncio
 import logging
+import math
 import re
 import time
 from dataclasses import replace
+from email.utils import parsedate_to_datetime
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 from bs4 import BeautifulSoup, Tag
@@ -15,15 +17,25 @@ BASE_URL = "https://www.house.kg"
 
 
 async def _filter_resources(route: Route):
-    # Photo URLs remain in the DOM and can still be sent to Telegram.
-    if route.request.resource_type in {"image", "font", "media"}:
-        await route.abort()
-    else:
+    # Verified against the live site: listings and publication dates are in
+    # server-rendered HTML. Do not download scripts, frames or other assets.
+    request = route.request
+    if request.is_navigation_request() and request.frame == request.frame.page.main_frame:
         await route.continue_()
+    else:
+        await route.abort()
 
 
 class ParseError(ValueError):
     """Unexpected page or incomplete response; must not initialize a tracker."""
+
+
+class SiteUnavailable(ParseError):
+    """Stop this scan and let the scheduler respect the site's cooldown."""
+
+    def __init__(self, status: int, retry_after: float):
+        super().__init__(f"House.kg HTTP {status}; pause {retry_after:g}s")
+        self.retry_after = retry_after
 
 
 def normalize_url(url: str) -> str:
@@ -80,13 +92,18 @@ def publication_bounds(text: str, observed_at: float) -> tuple[float | None, flo
     if value in {"только что", "сейчас"}:
         return observed_at - 60, observed_at
     match = re.fullmatch(
-        r"(\d+) (секунд[ауы]?|минут[ауы]?|час(?:а|ов)?|день|дня|дней|недел[яьи]) назад",
+        r"(\d+) (секунд[ауы]?|минут[ауы]?|час(?:а|ов)?|день|дня|дней|недел[яьи]|месяц(?:а|ев)?|год|года|лет) назад",
         value,
     )
     if not match:
         return None, None
     amount = int(match[1])
     unit = match[2]
+    if unit.startswith('месяц') or unit in {'год', 'года', 'лет'}:
+        # Calendar lengths vary. These conservative bounds are sufficient to
+        # prove an ad older than 48h, without inventing an exact timestamp.
+        minimum, maximum = (28, 31) if unit.startswith('месяц') else (365, 366)
+        return observed_at - (amount + 1) * maximum * 86400, observed_at - amount * minimum * 86400
     seconds = (
         1 if unit.startswith("секунд") else
         60 if unit.startswith("минут") else
@@ -223,11 +240,26 @@ class HouseParser:
             try:
                 async with asyncio.timeout(60):
                     response = await page.goto(url, wait_until="domcontentloaded", timeout=45000)
+                    if response is not None and response.status in {403, 429}:
+                        retry_after = 600.0
+                        value = response.headers.get('retry-after', '')
+                        try:
+                            retry_after = max(retry_after, float(value))
+                        except ValueError:
+                            try:
+                                retry_after = max(retry_after, parsedate_to_datetime(value).timestamp() - time.time())
+                            except (ValueError, TypeError, OverflowError):
+                                pass
+                        if not math.isfinite(retry_after):
+                            retry_after = 600.0
+                        raise SiteUnavailable(response.status, retry_after)
                     if response is None or response.status != 200:
                         raise ParseError(f"HTTP {response.status if response else 'no response'}")
                     normalize_url(page.url)
                     result = await page.content()
                     return result, time.time()
+            except SiteUnavailable:
+                raise
             except Exception:
                 if attempt:
                     raise
@@ -245,7 +277,7 @@ class HouseParser:
     async def fetch_listings(self, url: str) -> list[Listing]:
         urls = [search_url(url, number) for number in range(1, self.pages + 1)]
         context = await self.browser.new_context(
-            locale="ru-RU", timezone_id="Asia/Bishkek", service_workers="block",
+            locale="ru-RU", timezone_id="Asia/Bishkek", service_workers="block", java_script_enabled=False,
         )
         try:
             await context.route("**/*", _filter_resources)
@@ -271,7 +303,7 @@ class HouseParser:
         if not listings:
             return []
         context = await self.browser.new_context(
-            locale="ru-RU", timezone_id="Asia/Bishkek", service_workers="block",
+            locale="ru-RU", timezone_id="Asia/Bishkek", service_workers="block", java_script_enabled=False,
         )
         try:
             await context.route("**/*", _filter_resources)
@@ -281,6 +313,8 @@ class HouseParser:
                 try:
                     html, observed_at = await self._html(page, item.url)
                     item = parse_detail(html, item, observed_at)
+                except SiteUnavailable:
+                    raise
                 except Exception:
                     # The ID must still be recorded. An unknown date is never
                     # sufficient evidence for sending a notification.

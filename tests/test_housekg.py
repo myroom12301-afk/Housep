@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, patch
 from housekg.models import Listing, MAX_AGE_SECONDS
 from housekg.monitor import HouseMonitor
 from housekg.parser import (
-    HouseParser, ParseError, listing_id, parse_detail, parse_search,
+    HouseParser, ParseError, SiteUnavailable, _filter_resources, listing_id, parse_detail, parse_search,
     publication_bounds, search_url,
 )
 from housekg.storage import HouseStore
@@ -36,6 +36,14 @@ def ad(identifier, age=3600, **kwargs):
 
 
 class HtmlTests(unittest.TestCase):
+    def test_calendar_months_and_years_are_known_old_dates(self):
+        for value in ('1 месяц', '5 месяцев', '2 месяца', '1 год', '2 года', '5 лет'):
+            with self.subTest(value=value):
+                oldest, newest = publication_bounds(f'Добавлено {value} назад', NOW)
+                self.assertIsNotNone(oldest)
+                self.assertLessEqual(oldest, newest)
+                self.assertLess(newest, NOW - MAX_AGE_SECONDS)
+
     def test_real_search_data_and_opaque_id(self):
         listings = parse_search(fixture("search.html"), search_url(URL), NOW)
         first = listings[0]
@@ -135,6 +143,43 @@ class HtmlTests(unittest.TestCase):
 
 
 class BrowserTests(unittest.IsolatedAsyncioTestCase):
+    async def test_only_main_html_navigation_is_allowed(self):
+        class Frame:
+            pass
+        main = Frame()
+        main.page = SimpleNamespace(main_frame=main)
+        child = Frame()
+        child.page = main.page
+        for navigation, frame, allowed in ((True, main, True), (True, child, False), (False, main, False)):
+            request = SimpleNamespace(is_navigation_request=lambda: navigation, frame=frame)
+            route = SimpleNamespace(request=request, abort=AsyncMock(), continue_=AsyncMock())
+            await _filter_resources(route)
+            self.assertEqual(route.continue_.await_count, int(allowed))
+            self.assertEqual(route.abort.await_count, int(not allowed))
+
+    async def test_site_limits_are_not_retried_and_retry_after_is_respected(self):
+        from email.utils import formatdate
+        for status, header, expected in ((403, '', 600), (429, '900', 900),
+                                          (429, formatdate(NOW+1200, usegmt=True), 1200),
+                                          (429, 'invalid', 600), (429, 'inf', 600)):
+            with self.subTest(status=status, header=header):
+                page = SimpleNamespace(goto=AsyncMock(return_value=SimpleNamespace(
+                    status=status, headers={'retry-after': header})))
+                with patch('housekg.parser.time.time', return_value=NOW):
+                    with self.assertRaises(SiteUnavailable) as caught:
+                        await HouseParser(None, delay=0)._html(page, URL)
+                self.assertEqual(caught.exception.retry_after, expected)
+                page.goto.assert_awaited_once()
+
+    async def test_detail_limit_propagates_and_closes_context(self):
+        context = SimpleNamespace(new_page=AsyncMock(), close=AsyncMock(), route=AsyncMock())
+        parser = HouseParser(SimpleNamespace(new_context=AsyncMock(return_value=context)), delay=0)
+        parser._html = AsyncMock(side_effect=SiteUnavailable(429, 900))
+        with self.assertRaises(SiteUnavailable):
+            await parser.enrich([ad('one-1'), ad('two-2')])
+        parser._html.assert_awaited_once()
+        context.close.assert_awaited_once()
+
     async def fetch_short_search(self, pages):
         visited = []
 

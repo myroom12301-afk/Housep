@@ -20,6 +20,7 @@ from db.queries import BusinessError, Repository
 from housekg.config import Settings
 from housekg.models import Listing
 from housekg.monitor import HouseMonitor
+from housekg.parser import SiteUnavailable
 from housekg.storage import HouseStore
 from scheduler import check_loop, check_tracker, send_reminders
 from bot.notices import payment_to_admin
@@ -381,6 +382,33 @@ class ProductTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_scheduler_long_cycle_does_not_add_another_interval(self):
         await self.assert_cycle_wait(scan_duration=650, expected_delay=0)
+
+    async def test_scheduler_stops_other_trackers_during_site_cooldown(self):
+        await self.paid_user()
+        await self.repo.add_tracker(10, 'One', 'https://www.house.kg/snyat?rooms=1')
+        await self.repo.add_tracker(10, 'Two', 'https://www.house.kg/snyat?rooms=2')
+        browser = SimpleNamespace(close=AsyncMock())
+        playwright = SimpleNamespace(chromium=SimpleNamespace(launch=AsyncMock(return_value=browser)))
+        health = SimpleNamespace(beat=lambda: None)
+        with patch('scheduler.check_tracker', side_effect=SiteUnavailable(429, 900)) as scan, \
+             patch('scheduler.asyncio.sleep', side_effect=asyncio.CancelledError) as sleep, \
+             self.assertLogs('scheduler', level='WARNING'):
+            with self.assertRaises(asyncio.CancelledError):
+                await check_loop(SimpleNamespace(), self.repo, self.settings, playwright, health)
+        scan.assert_awaited_once()
+        self.assertEqual(sleep.await_args.args[0], 30)
+        browser.close.assert_awaited_once()
+
+    async def test_receipt_delivery_is_not_duplicated_by_concurrent_maintenance(self):
+        await self.paid_user()
+        payment = await self.repo.checkout(10, 'renewal', days=30)
+        payment = await self.repo.submit_receipt(10, 'receipt', 'photo')
+        bot = SimpleNamespace(send_photo=AsyncMock())
+        await asyncio.gather(*(payment_to_admin(bot, self.repo, self.settings, payment) for _ in range(2)))
+        bot.send_photo.assert_awaited_once()
+        # Explicit /payments must still be able to redisplay an existing receipt.
+        await payment_to_admin(bot, self.repo, self.settings, payment, force=True)
+        self.assertEqual(bot.send_photo.await_count, 2)
 
 
 if __name__ == '__main__':

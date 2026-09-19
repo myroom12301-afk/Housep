@@ -170,16 +170,28 @@ class CacheTests(unittest.IsolatedAsyncioTestCase):
         notify.assert_not_awaited()
         self.raw.enrich.assert_awaited_once()
 
-    async def test_failed_search_is_not_cached_or_initialized(self):
+    async def test_failed_search_retries_next_cycle_without_initializing_any_tracker(self):
         self.raw.fetch_listings.side_effect = [ParseError('page 8 failed'), [listing()]]
         notify = AsyncMock()
         with self.assertRaises(ParseError):
             await self.monitor.check('a', URL, notify)
         self.assertFalse(await self.store.tracker('a', URL))
         self.assertEqual(self.cache.searches, {})
+        with self.assertRaises(ParseError):
+            await self.monitor.check('b', URL, notify)
+        self.assertFalse(await self.store.tracker('b', URL))
+        self.raw.fetch_listings.assert_awaited_once()
+        self.new_cycle()
         await self.monitor.check('b', URL, notify)
         self.assertEqual(self.raw.fetch_listings.await_count, 2)
         notify.assert_not_awaited()
+
+    async def test_query_key_order_shares_search_but_repeated_value_order_does_not(self):
+        await self.parser.fetch_listings('https://house.kg/snyat?rooms=1&rooms=2&region=1')
+        await self.parser.fetch_listings('https://www.house.kg/snyat?region=1&rooms=1&rooms=2')
+        self.raw.fetch_listings.assert_awaited_once()
+        await self.parser.fetch_listings('https://www.house.kg/snyat?region=1&rooms=2&rooms=1')
+        self.assertEqual(self.raw.fetch_listings.await_count, 2)
 
     async def test_empty_search_is_cached_and_page_limits_are_separate(self):
         self.raw.fetch_listings.side_effect = lambda url: []

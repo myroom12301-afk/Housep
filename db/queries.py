@@ -1,3 +1,4 @@
+import asyncio
 from datetime import date, timedelta
 
 from housekg.parser import search_url
@@ -24,6 +25,7 @@ class Repository:
         self.settings = settings
         self.path = settings.db
         self.today = today_fn
+        self.notification_lock = asyncio.Lock()
 
     def active(self, user):
         return bool(user and not user['is_blocked'] and user['subscription_until']
@@ -261,6 +263,16 @@ class Repository:
         }[kind]
         async with connection(self.path, write=True) as db:
             await db.execute(sql, (item_id,))
+
+    async def notice_due(self, kind, item_id, *, force=False):
+        sql = {
+            'payment': "SELECT admin_notified AS sent FROM payments WHERE id=? AND status='pending'",
+            'decision': "SELECT user_notified AS sent FROM payments WHERE id=? AND status IN ('approved','rejected')",
+            'request': "SELECT admin_notified AS sent FROM tracker_requests WHERE id=? AND status='pending'",
+        }[kind]
+        async with connection(self.path) as db:
+            item = await row(db, sql, (item_id,))
+        return bool(item and (force or not item['sent']))
 
     async def reminder_sent(self, user_id, kind, key):
         async with connection(self.path) as db:
