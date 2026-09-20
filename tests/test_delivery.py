@@ -67,9 +67,10 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(soup.find('script'))
         self.assertEqual(soup.find('a')['href'], ad.url)
 
-    def test_cached_relative_age_is_not_displayed_as_current_age(self):
+    def test_publication_date_is_not_displayed_in_notification(self):
         ad = item(published_text='Добавлено 1 час назад',
                   published_earliest=1_800_000_000, published_latest=1_800_003_600)
         text = notification_text(ad, 'Search')
         self.assertNotIn('1 час назад', text)
-        self.assertIn('Бишкек, оценка', text)
+        self.assertNotIn('Добавлено', text)
+        self.assertNotIn('Бишкек, оценка', text)
