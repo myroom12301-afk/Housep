@@ -9,6 +9,7 @@ from bot import messages as msg, keyboards as kb
 from bot.notices import payment_to_admin, request_to_admin, decision_to_user
 from db.database import BISHKEK
 from housekg.monitor import HouseMonitor
+from housekg.browser import BrowserSession
 from housekg.cache import CachedHouseParser, CycleCache
 from housekg.parser import HouseParser, SiteUnavailable
 from housekg.storage import HouseStore
@@ -48,6 +49,7 @@ async def check_tracker(bot, repo, monitor, tracker, delivery=None):
 
 async def check_loop(bot, repo, settings, playwright, health):
     browser = None
+    session = None
     failures = 0
     alerted = False
     delivery = DeliveryState()
@@ -65,9 +67,15 @@ async def check_loop(bot, repo, settings, playwright, health):
                     health.beat()
                     try:
                         if not browser or not browser.is_connected():
+                            if session:
+                                await session.close()
                             async with asyncio.timeout(60):
                                 browser = await playwright.chromium.launch(headless=True, channel=settings.browser_channel)
-                        parser = HouseParser(browser, pages=settings.pages, progress=health.beat)
+                            session = BrowserSession(browser, mode=settings.browser_mode, state_path=settings.browser_state)
+                            logger.info("Браузер House.kg: режим=%s, паузы=%g–%g с, общая сессия",
+                                        settings.browser_mode, settings.delay_min, settings.delay_max)
+                        parser = HouseParser(browser, pages=settings.pages, progress=health.beat,
+                                             session=session, delay=settings.delay_min, delay_max=settings.delay_max)
                         parser = CachedHouseParser(parser, store, cache)
                         result = await check_tracker(bot, repo, HouseMonitor(parser, store), tracker, delivery)
                         successes += 1
@@ -108,6 +116,8 @@ async def check_loop(bot, repo, settings, playwright, health):
                 else:
                     await asyncio.sleep(delay)
     finally:
+        if session:
+            await session.close()
         if browser:
             try:
                 await asyncio.wait_for(browser.close(), 10)

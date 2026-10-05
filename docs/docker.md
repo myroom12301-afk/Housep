@@ -57,6 +57,10 @@ Windows-пути и `BROWSER_CHANNEL=msedge` из локальных настр�
 
 SQLite хранится в именованном томе `houseradar_data`, включая пользователей,
 оплаты, трекеры и увиденные объявления. Пересборка контейнера сохраняет том.
+Там же сохраняется `/data/housekg.browser-state.json` с cookies и localStorage
+сессии House.kg. Обычная загрузка браузера включена по умолчанию; для экономного
+режима укажите в `.env` `HOUSE_BROWSER_MODE=html`. Диапазон пауз задают
+`HOUSE_DELAY_MIN_SECONDS=2` и `HOUSE_DELAY_MAX_SECONDS=5`.
 При первом запуске с новым томом база будет пустой; локальный `housekg.db`
 из папки проекта автоматически не переносится.
 
@@ -97,8 +101,9 @@ docker compose build
 docker run --rm --init houseradar:local --help
 ```
 
-Цель `test` запускает все unit/integration-тесты, затем открывает Chromium
-на локальном HTML и проверяет запись SQLite с WAL в `/data` от имени `app`.
+Цель `test` запускает все unit/integration-тесты, затем проверяет Chromium
+на локальном HTTP-сервере: JavaScript, CSS, HTTP-кеш и восстановление сессии
+после перезапуска браузера. Проверяется и запись SQLite с WAL в `/data` от имени `app`.
 Проверка не использует Telegram, House.kg или настоящие реквизиты.
 Рабочая цель `runtime` не включает тестовые файлы.
 

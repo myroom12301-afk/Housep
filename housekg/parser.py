@@ -2,31 +2,24 @@ import asyncio
 import json
 import logging
 import math
+import random
 import re
 import time
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 from bs4 import BeautifulSoup, Tag
-from playwright.async_api import Browser, Route
+from playwright.async_api import Browser, TimeoutError as BrowserTimeout
 
+from .browser import BrowserSession, html_only as _filter_resources
 from .models import Listing, PAGES_TO_CHECK
 
 logger = logging.getLogger(__name__)
 BASE_URL = "https://www.house.kg"
 BISHKEK = timezone(timedelta(hours=6))
-
-
-async def _filter_resources(route: Route):
-    # Verified against the live site: listings and publication dates are in
-    # server-rendered HTML. Do not download scripts, frames or other assets.
-    request = route.request
-    if request.is_navigation_request() and request.frame == request.frame.page.main_frame:
-        await route.continue_()
-    else:
-        await route.abort()
 
 
 class ParseError(ValueError):
@@ -388,20 +381,38 @@ def has_next_page(html: str) -> bool:
 class HouseParser:
     """Use the caller's long-lived browser. All page requests are sequential."""
 
-    def __init__(self, browser: Browser, pages: int = PAGES_TO_CHECK, delay: float = 1, progress=None):
-        if pages < 1 or delay < 0:
-            raise ValueError("pages >= 1, delay >= 0 required")
+    def __init__(self, browser: Browser, pages: int = PAGES_TO_CHECK, delay: float = 1, progress=None,
+                 *, delay_max: float | None = None, session: BrowserSession | None = None):
+        delay_max = delay if delay_max is None else delay_max
+        if pages < 1 or not math.isfinite(delay) or not math.isfinite(delay_max) or delay < 0 or delay_max < delay:
+            raise ValueError("pages >= 1, 0 <= delay <= delay_max required")
         self.browser = browser
         self.pages = pages
         self.delay = delay
+        self.delay_max = delay_max
+        self.session = session
         self.progress = progress or (lambda: None)
+
+    async def _browse(self, page):
+        # Wait for ordinary resources, but don't let a slow image/analytics
+        # connection hold the entire scan. Never wait for networkidle.
+        try:
+            await page.wait_for_load_state("load", timeout=8000)
+        except BrowserTimeout:
+            pass
+        await asyncio.sleep(random.uniform(0.5, 1.0))
+        await page.mouse.wheel(0, random.randint(180, 420))
+        await asyncio.sleep(random.uniform(0.2, 0.5))
 
     async def _html(self, page, url: str) -> tuple[str, float]:
         for attempt in range(2):
             self.progress()
             try:
                 async with asyncio.timeout(60):
-                    response = await page.goto(url, wait_until="domcontentloaded", timeout=45000)
+                    options = {"wait_until": "domcontentloaded", "timeout": 45000}
+                    if self.session and self.session.last_url:
+                        options["referer"] = self.session.last_url
+                    response = await page.goto(url, **options)
                     if response is not None and response.status in {403, 429}:
                         retry_after = 600.0
                         value = response.headers.get('retry-after', '')
@@ -418,7 +429,12 @@ class HouseParser:
                     if response is None or response.status != 200:
                         raise ParseError(f"HTTP {response.status if response else 'no response'}")
                     normalize_url(page.url)
+                    if self.session and self.session.mode == "browser":
+                        await self._browse(page)
+                        normalize_url(page.url)
                     result = await page.content()
+                    if self.session:
+                        self.session.last_url = page.url
                     return result, time.time()
             except SiteUnavailable:
                 raise
@@ -428,7 +444,7 @@ class HouseParser:
                 await asyncio.sleep(2)
             finally:
                 self.progress()
-                await asyncio.sleep(self.delay)
+                await asyncio.sleep(random.uniform(self.delay, self.delay_max))
 
     async def _close(self, context):
         try:
@@ -436,14 +452,26 @@ class HouseParser:
         except Exception:
             logger.warning("Не удалось закрыть контекст House.kg", exc_info=True)
 
-    async def fetch_listings(self, url: str) -> list[Listing]:
-        urls = [search_url(url, number) for number in range(1, self.pages + 1)]
+    @asynccontextmanager
+    async def _page(self):
+        if self.session:
+            async with self.session.page() as page:
+                yield page
+            return
+        # Preserve the standalone HTML-only parser API. The bot and CLI pass
+        # their shared BrowserSession with explicitly configured browsing mode.
         context = await self.browser.new_context(
             locale="ru-RU", timezone_id="Asia/Bishkek", service_workers="block", java_script_enabled=False,
         )
         try:
             await context.route("**/*", _filter_resources)
-            page = await context.new_page()
+            yield await context.new_page()
+        finally:
+            await self._close(context)
+
+    async def fetch_listings(self, url: str) -> list[Listing]:
+        urls = [search_url(url, number) for number in range(1, self.pages + 1)]
+        async with self._page() as page:
             by_id: dict[str, Listing] = {}
             for number, page_url in enumerate(urls, 1):
                 html, observed_at = await self._html(page, page_url)
@@ -458,18 +486,11 @@ class HouseParser:
                     logger.info("House.kg: конец выдачи на странице %d", number)
                     break
             return list(by_id.values())
-        finally:
-            await self._close(context)
 
     async def enrich(self, listings: list[Listing]) -> list[Listing]:
         if not listings:
             return []
-        context = await self.browser.new_context(
-            locale="ru-RU", timezone_id="Asia/Bishkek", service_workers="block", java_script_enabled=False,
-        )
-        try:
-            await context.route("**/*", _filter_resources)
-            page = await context.new_page()
+        async with self._page() as page:
             result = []
             for item in listings:
                 try:
@@ -483,5 +504,3 @@ class HouseParser:
                     logger.warning("Не удалось прочитать «Добавлено» у %s", item.id, exc_info=True)
                 result.append(item)
             return result
-        finally:
-            await self._close(context)

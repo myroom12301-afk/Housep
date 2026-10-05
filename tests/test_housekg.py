@@ -415,6 +415,27 @@ class ConfigTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     load_settings(self.env_file)
 
+    def test_browser_defaults_and_state_path_follow_database(self):
+        settings = load_settings(self.env_file)
+        self.assertEqual(settings.browser_mode, "browser")
+        self.assertEqual((settings.delay_min, settings.delay_max), (2, 5))
+        self.assertEqual(settings.browser_state, self.env_file.parent / "state.browser-state.json")
+
+    def test_html_mode_and_custom_delays(self):
+        with patch.dict("os.environ", {"HOUSE_BROWSER_MODE": "html", "HOUSE_DELAY_MIN_SECONDS": "0", "HOUSE_DELAY_MAX_SECONDS": "1.5"}):
+            settings = load_settings(self.env_file)
+        self.assertEqual(settings.browser_mode, "html")
+        self.assertEqual((settings.delay_min, settings.delay_max), (0, 1.5))
+
+    def test_invalid_browser_mode_and_delay_ranges_fail_early(self):
+        for values in (
+            {"HOUSE_BROWSER_MODE": "unknown"}, {"HOUSE_DELAY_MIN_SECONDS": "-1"},
+            {"HOUSE_DELAY_MIN_SECONDS": "nan"}, {"HOUSE_DELAY_MAX_SECONDS": "inf"},
+            {"HOUSE_DELAY_MIN_SECONDS": "6", "HOUSE_DELAY_MAX_SECONDS": "5"},
+        ):
+            with self.subTest(values=values), patch.dict("os.environ", values), self.assertRaises(ValueError):
+                load_settings(self.env_file)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,6 +9,7 @@ from pathlib import Path
 
 from playwright.async_api import async_playwright
 from .config import DEFAULT_ENV_FILE, load_settings
+from .browser import BrowserSession
 from .parser import HouseParser, search_url
 
 
@@ -20,8 +21,12 @@ async def run(args):
     urls = list(dict.fromkeys(search_url(url) for url in args.url))
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch(headless=True, channel=args.browser_channel)
+        # Inspection uses its own session, without overwriting the running
+        # bot's saved cookies/localStorage.
+        session = BrowserSession(browser, mode=args.settings.browser_mode)
         try:
-            parser = HouseParser(browser, pages=args.pages)
+            parser = HouseParser(browser, pages=args.pages, session=session,
+                                 delay=args.settings.delay_min, delay_max=args.settings.delay_max)
             for url in urls:
                 listings = await parser.fetch_listings(url)
                 enriched = await parser.enrich(listings[:args.details])
@@ -29,6 +34,7 @@ async def run(args):
                 print(json.dumps([details.get(item.id, item).to_dict() for item in listings],
                                  ensure_ascii=False, indent=2))
         finally:
+            await session.close()
             await browser.close()
 
 

@@ -12,6 +12,8 @@ assets/payment-qr.*
 *.sqlite3
 *.db-shm
 *.db-wal
+*.browser-state.json
+*.browser-state.json.tmp
 .housekg-inspect/
 *.egg-info/
 build/

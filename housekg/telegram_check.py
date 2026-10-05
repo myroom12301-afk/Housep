@@ -18,6 +18,7 @@ from bot import keyboards as kb
 from bot.commands import ADMIN_COMMANDS, PUBLIC_COMMANDS
 from .config import DEFAULT_ENV_FILE, load_settings
 from .parser import HouseParser
+from .browser import BrowserSession
 from .telegram import telegram_notifier
 
 
@@ -80,8 +81,10 @@ async def run(args):
         if args.search_url:
             async with async_playwright() as playwright:
                 browser = await playwright.chromium.launch(headless=True, channel=settings.browser_channel)
+                browser_session = BrowserSession(browser, mode=settings.browser_mode)
                 try:
-                    parser = HouseParser(browser, pages=1)
+                    parser = HouseParser(browser, pages=1, session=browser_session,
+                                         delay=settings.delay_min, delay_max=settings.delay_max)
                     items = await parser.fetch_listings(args.search_url)
                     if not items:
                         raise ValueError('Search has no listings for the notification check')
@@ -90,6 +93,7 @@ async def run(args):
                         bot, settings.admin_id, 'ТЕСТ — пример объявления, не новое предложение',
                     )(details[0])
                 finally:
+                    await browser_session.close()
                     await browser.close()
         print(f'PASS: Telegram returned original Unicode text for {session.verified} responses; admin only', flush=True)
 

@@ -399,6 +399,28 @@ class ProductTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sleep.await_args.args[0], 30)
         browser.close.assert_awaited_once()
 
+    async def test_scheduler_shares_browser_session_between_trackers(self):
+        await self.paid_user()
+        await self.repo.add_tracker(10, 'One', 'https://www.house.kg/snyat?rooms=1')
+        await self.repo.add_tracker(10, 'Two', 'https://www.house.kg/snyat?rooms=2')
+        browser = SimpleNamespace(close=AsyncMock(), is_connected=lambda: True)
+        playwright = SimpleNamespace(chromium=SimpleNamespace(launch=AsyncMock(return_value=browser)))
+        sessions = []
+
+        async def scan(bot, repo, monitor, tracker, delivery):
+            sessions.append(monitor.parser.parser.session)
+            self.assertEqual((monitor.parser.parser.delay, monitor.parser.parser.delay_max), (2, 5))
+
+        with patch('scheduler.check_tracker', side_effect=scan), \
+             patch('scheduler.asyncio.sleep', side_effect=[None, None, asyncio.CancelledError]):
+            with self.assertRaises(asyncio.CancelledError):
+                await check_loop(SimpleNamespace(), self.repo, self.settings, playwright, SimpleNamespace(beat=lambda: None))
+        self.assertEqual(len(sessions), 2)
+        self.assertIs(sessions[0], sessions[1])
+        self.assertEqual(sessions[0].state_path, self.settings.browser_state)
+        playwright.chromium.launch.assert_awaited_once()
+        browser.close.assert_awaited_once()
+
     async def test_receipt_delivery_is_not_duplicated_by_concurrent_maintenance(self):
         await self.paid_user()
         payment = await self.repo.checkout(10, 'renewal', days=30)
