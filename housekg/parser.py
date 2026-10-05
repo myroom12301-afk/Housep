@@ -1,9 +1,11 @@
 import asyncio
+import json
 import logging
 import math
 import re
 import time
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
@@ -14,6 +16,7 @@ from .models import Listing, PAGES_TO_CHECK
 
 logger = logging.getLogger(__name__)
 BASE_URL = "https://www.house.kg"
+BISHKEK = timezone(timedelta(hours=6))
 
 
 async def _filter_resources(route: Route):
@@ -60,8 +63,14 @@ def search_url(url: str, page: int = 1) -> str:
         raise ValueError("Нужна ссылка на поиск House.kg: например /kupit-kvartiru или /snyat с фильтрами")
     if page < 1:
         raise ValueError("Номер страницы должен быть положительным")
-    # Preserve repeated/blank filters, replacing only pagination.
+    # The October 2026 site uses q; legacy search is silently ignored there.
+    # Translate at request time without changing tracker URLs or their history.
     params = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k != "page"]
+    old_search = [v for k, v in params if k == "search"]
+    new_search = [v for k, v in params if k == "q"]
+    if old_search and new_search and old_search != new_search:
+        raise ValueError("Параметры search и q задают разные поисковые запросы")
+    params = [("q" if k == "search" else k, v) for k, v in params if k != "search" or not new_search]
     params.append(("page", str(page)))
     return urlunsplit(parts._replace(query=urlencode(params)))
 
@@ -77,6 +86,146 @@ def listing_id(url: str) -> str:
 def _text(node: Tag | BeautifulSoup, selector: str) -> str:
     found = node.select_one(selector)
     return " ".join(found.stripped_strings) if found else ""
+
+
+def _structured_data(soup: BeautifulSoup, kind: str) -> list[dict]:
+    """Read public JSON-LD, including arrays/@graph; never execute scripts."""
+    def matching(value):
+        if isinstance(value, list):
+            for item in value:
+                yield from matching(item)
+        elif isinstance(value, dict):
+            types = value.get("@type", [])
+            if kind == types or isinstance(types, list) and kind in types:
+                yield value
+            yield from matching(value.get("@graph"))
+
+    result = []
+    for script in soup.select('script[type="application/ld+json"]'):
+        try:
+            value = json.loads(script.get_text())
+        except ValueError as error:
+            raise ParseError("Повреждены структурированные данные House.kg") from error
+        result.extend(matching(value))
+    return result
+
+
+def _price(text: str) -> tuple[int | float | None, str | None]:
+    currency = "USD" if "$" in text else "KGS" if "сом" in text.lower() or "⃀" in text else None
+    amount = re.search(r"\d[\d\s\u00a0]*(?:[.,]\d+)?", text)
+    if not amount or not currency:
+        return None, currency
+    value = float(re.sub(r"\s", "", amount[0]).replace(",", "."))
+    return (int(value) if value.is_integer() else value), currency
+
+
+def _page_number(url: str) -> int:
+    value = dict(parse_qsl(urlsplit(url).query)).get("page", "1")
+    if not value.isdecimal() or int(value) < 1:
+        raise ParseError("Не распознан номер страницы выдачи")
+    return int(value)
+
+
+def _current_pagination(soup: BeautifulSoup) -> tuple[int, bool] | None:
+    pagination = soup.select_one('nav[aria-label="Страницы"]')
+    if pagination is None:
+        return None
+    active = pagination.select_one('a[aria-current="page"][href]')
+    if active is None:
+        raise ParseError("Не распознана текущая страница выдачи")
+    current = _page_number(active["href"])
+    forward = pagination.select_one('a[rel~="next"][href]')
+    if forward is None:
+        if any(_page_number(a["href"]) > current for a in pagination.select('a[href]')):
+            raise ParseError("Не распознана кнопка следующей страницы")
+        return current, False
+    current_url = urljoin(BASE_URL, active["href"])
+    next_url = urljoin(BASE_URL, forward["href"])
+    if _page_number(next_url) != current + 1 or search_url(next_url) != search_url(current_url):
+        raise ParseError("Не распознана ссылка следующей страницы")
+    return current, True
+
+
+def _parse_current_search(soup: BeautifulSoup, url: str, observed_at: float) -> list[Listing]:
+    indexes = _structured_data(soup, "ItemList")
+    if len(indexes) != 1:
+        raise ParseError("Не распознана выдача House.kg: нет .listings-wrapper или ItemList")
+    index = indexes[0]
+    entries, count = index.get("itemListElement"), index.get("numberOfItems")
+    if not isinstance(entries, list) or type(count) is not int or count < 0 or len(entries) != count:
+        raise ParseError("Неполный список объявлений в ItemList")
+    pagination = _current_pagination(soup)
+    actual = pagination[0] if pagination else 1
+    if actual != _page_number(url):
+        raise ParseError(f"Получена страница {actual} вместо {_page_number(url)}")
+    if pagination is None:
+        # The current site serves 20 results per page. The displayed total can
+        # include an ad without a slug (e.g. q=104), so it is not an exact DOM
+        # card count. But a total above 20 must have pagination.
+        total = soup.find(string=re.compile(r"^\s*Найдено\s+[\d\s]+\s+объявлен"))
+        if total and int(re.sub(r"\D", "", str(total))) > 20:
+            raise ParseError("Не найдена пагинация многостраничной выдачи")
+    if count == 0:
+        empty = any(h.get_text(" ", strip=True) == "У нас ещё нет таких объявлений" for h in soup.select("h2"))
+        if empty and not soup.select_one('article a[href*="/details/"]'):
+            return []
+        raise ParseError("Выдача пуста: требуется подтверждение разметки пустого результата")
+    identifiers = []
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(entry.get("url"), str):
+            raise ParseError("Объявление в ItemList без URL")
+        identifiers.append(listing_id(entry["url"]))
+    if len(set(identifiers)) != count:
+        raise ParseError("Повторяющиеся ID в ItemList")
+    # Desktop and mobile cards both occur in the server HTML. Only desktop
+    # cards have a separate title link. ItemList validates coverage and order.
+    by_id = {}
+    for card in soup.select("article"):
+        link = card.select_one('a.text-house-text-link[href*="/details/"]')
+        if link is None:
+            continue
+        identifier = listing_id(urljoin(url, link["href"]))
+        if identifier not in identifiers:
+            continue
+        title = " ".join(link.stripped_strings)
+        if not title:
+            raise ParseError(f"Карточка {identifier} без названия")
+        prices = [" ".join(n.stripped_strings) for n in card.select("span.text-house-text-primary-text.font-bold")]
+        price_text = prices[0] if prices else ""
+        price, currency = _price(price_text)
+        address = _text(card, "span.text-house-text-secondary-text")
+        photo = card.select_one('a[href*="/details/"] img[src]')
+        by_id[identifier] = Listing(
+            id=identifier, url=f"{BASE_URL}/details/{identifier}", title=title,
+            price=price, currency=currency, price_text=price_text,
+            price_addition=prices[1] if len(prices) > 1 else "",
+            is_negotiable="договор" in price_text.lower(),
+            city=address.split(",", 1)[0] or None, address=address,
+            image_url=urljoin(url, photo["src"]) if photo else None,
+            is_vip=card.select_one('[aria-label="VIP" i]') is not None,
+            description=_text(card, "p"),
+            seller=_text(card, "span.text-house-text-grey-blue:not(.absolute)"),
+            listing_time_text=_text(card, ":scope > span.text-house-text-grey-blue"),
+            fetched_at=observed_at,
+        )
+    if set(by_id) != set(identifiers):
+        raise ParseError(f"Неполная выдача: прочитано {len(by_id)} из {count} объявлений")
+    return [by_id[identifier] for identifier in identifiers]
+
+
+def _posted_bounds(value: str) -> tuple[float, float]:
+    # The site's datePosted copies created_at, in Bishkek local time (UTC+6).
+    # A date without time covers a whole day; do not invent midnight precision.
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)?", value):
+        raise ParseError("Не распознана дата публикации datePosted")
+    try:
+        posted = datetime.fromisoformat(value)
+    except ValueError as error:
+        raise ParseError("Не распознана дата публикации datePosted") from error
+    if posted.tzinfo is None:
+        posted = posted.replace(tzinfo=BISHKEK)
+    earliest = posted.timestamp()
+    return earliest, earliest + 86400 if len(value) == 10 else earliest
 
 
 def publication_bounds(text: str, observed_at: float) -> tuple[float | None, float | None]:
@@ -117,7 +266,7 @@ def parse_search(html: str, url: str, observed_at: float) -> list[Listing]:
     soup = BeautifulSoup(html, "html.parser")
     wrapper = soup.select_one(".listings-wrapper")
     if wrapper is None:
-        raise ParseError("Нет .listings-wrapper: ошибка загрузки или изменилась разметка")
+        return _parse_current_search(soup, url, observed_at)
     cards = wrapper.select(".listing")
     if not cards:
         empty = _text(wrapper, ".no-data")
@@ -150,12 +299,7 @@ def parse_search(html: str, url: str, observed_at: float) -> list[Listing]:
         if not title:
             raise ParseError(f"Карточка {identifier} без названия")
         price_text = _text(card, ".listing-prices-block .main .price")
-        currency = "USD" if "$" in price_text else "KGS" if "сом" in price_text else None
-        amount = re.search(r"\d[\d\s\u00a0]*(?:[.,]\d+)?", price_text)
-        price = None
-        if amount and currency:
-            value = float(re.sub(r"\s", "", amount[0]).replace(",", "."))
-            price = int(value) if value.is_integer() else value
+        price, currency = _price(price_text)
         photo = card.select_one('meta[itemprop="photo"]')
         address = _text(card, ".address")
         attrs = {
@@ -186,19 +330,35 @@ def parse_detail(html: str, listing: Listing, observed_at: float) -> Listing:
     if canonical is None or listing_id(canonical["href"]) != listing.id:
         raise ParseError("Страница объявления не соответствует запрошенному ID")
     added = _text(soup, ".added-info .added-span")
-    if not added:
-        raise ParseError("Не найдено поле «Добавлено»")
-    earliest, latest = publication_bounds(added, observed_at)
+    description = _text(soup, ".description .comment .original")
+    if added:
+        earliest, latest = publication_bounds(added, observed_at)
+    else:
+        details = _structured_data(soup, "RealEstateListing")
+        if len(details) != 1 or not isinstance(details[0].get("url"), str) or listing_id(details[0]["url"]) != listing.id:
+            raise ParseError("Не найдены структурированные данные запрошенного объявления")
+        detail = details[0]
+        posted = detail.get("datePosted")
+        if not isinstance(posted, str) or not posted:
+            raise ParseError("Не найдена дата публикации: «Добавлено» или datePosted")
+        earliest, latest = _posted_bounds(posted)
+        added = f"Добавлено {posted}"
+        if isinstance(detail.get("description"), str):
+            description = detail["description"]
     attributes = dict(listing.attributes)
     for row in soup.select(".info-row"):
         label, value = _text(row, ".label"), _text(row, ".info")
         if label and value:
             attributes[label] = value
+    for label_node in soup.select("dl dt"):
+        value_node = label_node.find_next_sibling("dd")
+        if value_node:
+            attributes[label_node.get_text(" ", strip=True)] = value_node.get_text(" ", strip=True)
     return replace(
         listing, published_text=added,
         raised_text=_text(soup, ".added-info .upped-span"),
         published_earliest=earliest, published_latest=latest,
-        description=_text(soup, ".description .comment .original") or listing.description,
+        description=description or listing.description,
         attributes=attributes,
     )
 
@@ -206,10 +366,12 @@ def parse_detail(html: str, listing: Listing, observed_at: float) -> Listing:
 def has_next_page(html: str) -> bool:
     """Call only after parse_search has validated the response.
 
-    Verified on House.kg: a single-page result has no .pagination; on the
-    final page, the parent of the forward link has class 'disabled'.
+    Current HTML uses nav/rel=next; legacy HTML uses .pagination/disabled.
     """
     soup = BeautifulSoup(html, "html.parser")
+    current = _current_pagination(soup)
+    if current is not None:
+        return current[1]
     pagination = soup.select_one(".pagination")
     if pagination is None:
         return False

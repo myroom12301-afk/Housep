@@ -25,8 +25,8 @@ class Listing:
     listing_time_text: str = ""
     published_text: str = ""
     raised_text: str = ""
-    # Bounds of publication time, in UTC Unix seconds. House displays rounded
-    # relative ages, so a single timestamp would imply precision it doesn't have.
+    # Bounds in UTC Unix seconds: exact datePosted has equal bounds; legacy
+    # rounded relative ages retain their original uncertainty.
     published_earliest: float | None = None
     published_latest: float | None = None
     fetched_at: float = 0

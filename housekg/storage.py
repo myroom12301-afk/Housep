@@ -60,7 +60,10 @@ class HouseStore:
             "SELECT * FROM house_trackers WHERE id = ?", (tracker_id,)
         ) as cursor:
             row = await cursor.fetchone()
-        if row["url"] != url:
+        # Existing databases retain the old search= URL. Its q= equivalent is
+        # the same tracker; compare normalized URLs without resetting history
+        # or rewriting the saved URL. Real filter changes still require a new ID.
+        if search_url(row["url"]) != url:
             raise ValueError("URL трекера изменился: создайте новый tracker_id для новой выдачи")
         return bool(row["is_initialized"])
 

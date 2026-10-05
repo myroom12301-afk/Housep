@@ -201,3 +201,9 @@ class CacheTests(unittest.IsolatedAsyncioTestCase):
         self.raw.pages = 2
         await self.parser.fetch_listings(URL)
         self.assertEqual(self.raw.fetch_listings.await_count, 2)
+
+    async def test_legacy_and_current_keyword_urls_share_search_cache(self):
+        await self.parser.fetch_listings(URL + '&search=Urbis')
+        await self.parser.fetch_listings(URL + '&q=Urbis')
+        self.raw.fetch_listings.assert_awaited_once()
+        self.assertEqual(self.cache.search_hits, 1)
