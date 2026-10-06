@@ -267,15 +267,17 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.store.__aexit__, None, None, None)
         self.parser = SimpleNamespace(fetch_listings=AsyncMock(), enrich=AsyncMock(side_effect=lambda x: x))
         self.now = NOW
+        self.created_at = NOW - 2 * 3600
         self.monitor = HouseMonitor(self.parser, self.store, clock=lambda: self.now)
         self.notify = AsyncMock(return_value=True)
 
-    async def scan(self, items, tracker_id="tracker"):
+    async def scan(self, items, tracker_id="tracker", *, created_at=None):
         self.parser.fetch_listings.return_value = items
-        return await self.monitor.check(tracker_id, URL, self.notify)
+        return await self.monitor.check(tracker_id, URL, self.notify,
+                                        created_at=self.created_at if created_at is None else created_at)
 
     async def test_initial_baseline_then_fresh_middle_and_last_old_vip(self):
-        initial = await self.scan([ad("known-1"), ad("known-2")])
+        initial = await self.scan([ad("known-1", age=3*3600), ad("known-2", age=3*3600)])
         self.assertTrue(initial.initialized)
         self.notify.assert_not_awaited()
         result = await self.scan([
@@ -292,11 +294,11 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(again.notified, 0)
 
     async def test_restart_preserves_ids_and_initialization(self):
-        await self.scan([ad("first-ad")])
+        await self.scan([ad("first-ad", age=3*3600)])
         async with HouseStore(self.path) as reopened:
             monitor = HouseMonitor(self.parser, reopened, clock=lambda: NOW)
             self.parser.fetch_listings.return_value = [ad("first-ad"), ad("second-ad")]
-            result = await monitor.check("tracker", URL, self.notify)
+            result = await monitor.check("tracker", URL, self.notify, created_at=self.created_at)
         self.assertFalse(result.initialized)
         self.assertEqual(result.notified, 1)
         self.assertEqual(self.notify.await_args.args[0].id, "second-ad")
@@ -305,17 +307,17 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
         await self.scan([])
         await self.scan([ad("new-ad")])
         self.notify.reset_mock()
-        await self.scan([ad("new-ad")], tracker_id="another-tracker")
+        await self.scan([ad("new-ad")], tracker_id="another-tracker", created_at=NOW)
         self.notify.assert_not_awaited()
 
     async def test_failed_search_does_not_initialize(self):
         self.parser.fetch_listings.side_effect = ParseError("page 8 failed")
         with self.assertRaises(ParseError):
-            await self.monitor.check("tracker", URL, self.notify)
+            await self.monitor.check("tracker", URL, self.notify, created_at=self.created_at)
         self.assertFalse(await self.store.tracker("tracker", URL))
         self.assertEqual(await self.store.records("tracker"), {})
         self.parser.fetch_listings.side_effect = None
-        result = await self.scan([ad("already-existing")])
+        result = await self.scan([ad("already-existing", age=3*3600)])
         self.assertTrue(result.initialized)
         self.notify.assert_not_awaited()
 
@@ -328,11 +330,12 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
         result = await self.scan([])  # No longer in the first eight pages.
         self.assertEqual(result.notified, 1)
 
-    async def test_baseline_unknown_date_never_notifies_after_recovery(self):
+    async def test_first_scan_unknown_date_before_creation_never_notifies_after_recovery(self):
         await self.scan([ad("baseline-ad", None)])
-        self.parser.enrich.side_effect = lambda items: [ad(item.id) for item in items]
+        self.parser.enrich.side_effect = lambda items: [ad(item.id, age=3*3600) for item in items]
         await self.scan([ad("baseline-ad", None)])
         self.notify.assert_not_awaited()
+        self.assertEqual((await self.store.records("tracker"))["baseline-ad"]["status"], "ignored")
 
     async def test_failed_delivery_remains_pending_then_retries(self):
         await self.scan([])
@@ -346,6 +349,7 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.store.records("tracker"))["new-ad"]["status"], "sent")
 
     async def test_expired_pending_is_not_sent(self):
+        self.created_at = NOW - MAX_AGE_SECONDS - 1
         await self.scan([])
         self.notify.return_value = False
         await self.scan([ad("new-ad", age=47*3600)])
@@ -365,7 +369,7 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
     async def test_changed_filter_requires_a_new_baseline(self):
         await self.scan([ad("baseline-ad")])
         with self.assertRaises(ValueError):
-            await self.monitor.check("tracker", URL+"?rooms=2", self.notify)
+            await self.monitor.check("tracker", URL+"?rooms=2", self.notify, created_at=self.created_at)
 
 
 class ConfigTests(unittest.TestCase):

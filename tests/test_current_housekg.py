@@ -218,7 +218,7 @@ class ExistingDatabaseTests(unittest.IsolatedAsyncioTestCase):
                     ("existing", old_url),
                 )
                 await store.connection.commit()
-                await store.save_scan("existing", [known], NOW - 60)
+                await store.save_scan("existing", [known], NOW - 60, created_at=known.published_earliest - 60)
                 await store.set_status("existing", known.id, "sent")
             async with HouseStore(path) as store:
                 parser = SimpleNamespace(
@@ -227,7 +227,7 @@ class ExistingDatabaseTests(unittest.IsolatedAsyncioTestCase):
                 )
                 notify = AsyncMock(return_value=True)
                 monitor = HouseMonitor(parser, store, clock=lambda: NOW)
-                result = await monitor.check("existing", old_url, notify)
+                result = await monitor.check("existing", old_url, notify, created_at=known.published_earliest - 60)
                 self.assertFalse(result.initialized)
                 self.assertEqual((result.new_ids, result.notified), (1, 1))
                 notify.assert_awaited_once()

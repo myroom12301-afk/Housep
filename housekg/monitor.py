@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import math
 import time
 from dataclasses import dataclass
 from typing import Awaitable, Callable
@@ -28,7 +29,9 @@ class HouseMonitor:
         self.clock = clock
         self._lock = asyncio.Lock()
 
-    async def check(self, tracker_id: str, url: str, notify: Notifier) -> ScanResult:
+    async def check(self, tracker_id: str, url: str, notify: Notifier, *, created_at: float) -> ScanResult:
+        if not math.isfinite(created_at):
+            raise ValueError("Некорректное время создания трекера")
         # One scheduler, one browser, sequential trackers, as in Lalaper.
         async with self._lock:
             initialized = await self.store.tracker(tracker_id, url)
@@ -60,12 +63,13 @@ class HouseMonitor:
                     needs_details.append(item)
             for item in await self.parser.enrich(needs_details):
                 current[item.id] = item
-            await self.store.save_scan(tracker_id, list(current.values()), self.clock())
+            await self.store.save_scan(tracker_id, list(current.values()), self.clock(), created_at=created_at)
 
             notified = 0
             for item in await self.store.pending(tracker_id):
-                # Delivery retries must not send an ad that aged past 48h.
-                if not item.is_fresh(self.clock()):
+                # Recheck legacy pending deliveries too, including ads that
+                # left the search. A restart/pause never moves the cutoff.
+                if not item.is_fresh(self.clock(), published_after=created_at):
                     await self.store.set_status(tracker_id, item.id, "ignored")
                     continue
                 try:

@@ -87,7 +87,7 @@ class HouseStore:
                     result[values.pop('ad_id')] = values
         return result
 
-    async def save_scan(self, tracker_id: str, items: list[Listing], now: float):
+    async def save_scan(self, tracker_id: str, items: list[Listing], now: float, *, created_at: float):
         """Commit the complete scan and initialization together, before sending."""
         await self.connection.execute("BEGIN IMMEDIATE")
         try:
@@ -119,12 +119,14 @@ class HouseStore:
                 previous = existing.get(item.id)
                 if previous and previous["status"] in {"baseline", "ignored", "sent"}:
                     status = previous["status"]
-                elif not initialized:
-                    status = "baseline"
-                elif item.published_earliest is None:
+                elif item.published_earliest is None or item.published_latest is None:
                     status = "waiting"
+                elif item.is_fresh(now, published_after=created_at):
+                    # A new publication between tracker creation and its first
+                    # completed scan must not be silently put in the baseline.
+                    status = "pending"
                 else:
-                    status = "pending" if item.is_fresh(now) else "ignored"
+                    status = "ignored" if initialized else "baseline"
                 await self.connection.execute("""
                     INSERT INTO house_seen_ads
                         (tracker_id, ad_id, first_seen, last_seen, payload, status)

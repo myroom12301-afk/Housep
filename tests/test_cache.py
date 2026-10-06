@@ -13,6 +13,7 @@ from housekg.storage import HouseStore
 
 
 NOW = 1_800_000_000.0
+CREATED = NOW - 3 * 3600
 URL = 'https://www.house.kg/snyat?rooms=2'
 
 
@@ -43,17 +44,20 @@ class CacheTests(unittest.IsolatedAsyncioTestCase):
         self.parser = CachedHouseParser(self.raw, self.store, self.cache)
         self.monitor = HouseMonitor(self.parser, self.store, clock=lambda: self.now)
 
+    async def check(self, tracker, url, notify, *, created_at=CREATED):
+        return await self.monitor.check(tracker, url, notify, created_at=created_at)
+
     async def initialize(self, tracker, url=URL):
         await self.store.tracker(tracker, url)
-        await self.store.save_scan(tracker, [], self.now)
+        await self.store.save_scan(tracker, [], self.now, created_at=CREATED)
 
     async def test_shared_search_notifies_both_trackers_and_keeps_baseline_silent(self):
         await self.initialize('a')
         await self.initialize('b')
         first, second, new_tracker = AsyncMock(return_value=True), AsyncMock(return_value=True), AsyncMock()
-        await self.monitor.check('a', URL, first)
-        await self.monitor.check('b', URL, second)
-        await self.monitor.check('new', URL, new_tracker)
+        await self.check('a', URL, first)
+        await self.check('b', URL, second)
+        await self.check('new', URL, new_tracker, created_at=NOW)
         first.assert_awaited_once()
         second.assert_awaited_once()
         new_tracker.assert_not_awaited()
@@ -70,14 +74,14 @@ class CacheTests(unittest.IsolatedAsyncioTestCase):
         await self.initialize('a')
         await self.initialize('b')
         first, second = AsyncMock(return_value=False), AsyncMock(return_value=True)
-        await self.monitor.check('a', URL, first)
-        await self.monitor.check('b', URL, second)
+        await self.check('a', URL, first)
+        await self.check('b', URL, second)
         self.assertEqual((await self.store.records('a'))['shared-1']['status'], 'pending')
         self.assertEqual((await self.store.records('b'))['shared-1']['status'], 'sent')
         self.new_cycle()
         first.return_value = True
-        await self.monitor.check('a', URL, first)
-        await self.monitor.check('b', URL, second)
+        await self.check('a', URL, first)
+        await self.check('b', URL, second)
         self.assertEqual(first.await_count, 2)
         second.assert_awaited_once()
         self.raw.enrich.assert_awaited_once()
@@ -90,8 +94,8 @@ class CacheTests(unittest.IsolatedAsyncioTestCase):
             listing(), price=200 if url == other else 100, is_vip=url == other,
         )]
         first, second = AsyncMock(return_value=True), AsyncMock(return_value=True)
-        await self.monitor.check('a', URL, first)
-        await self.monitor.check('b', other, second)
+        await self.check('a', URL, first)
+        await self.check('b', other, second)
         self.assertEqual(self.raw.fetch_listings.await_count, 2)
         self.raw.enrich.assert_awaited_once()
         self.assertEqual(first.await_args.args[0].price, 100)
@@ -119,22 +123,22 @@ class CacheTests(unittest.IsolatedAsyncioTestCase):
         first, second = AsyncMock(return_value=True), AsyncMock(return_value=True)
         await self.initialize('a')
         await self.initialize('b', other)
-        await self.monitor.check('a', URL, first)
-        await self.monitor.check('b', other, second)
+        await self.check('a', URL, first)
+        await self.check('b', other, second)
         self.assertEqual({call.args[0].id for call in first.await_args_list}, {'only-first', 'shared-1'})
         self.assertEqual({call.args[0].id for call in second.await_args_list}, {'only-second', 'shared-1'})
         loaded = [item.id for call in self.raw.enrich.await_args_list for item in call.args[0]]
         self.assertEqual(loaded.count('shared-1'), 1)
 
     async def test_persistent_publication_survives_restart_and_ages_out(self):
-        await self.monitor.check('baseline', URL, AsyncMock())
+        await self.check('baseline', URL, AsyncMock(), created_at=NOW)
         async with HouseStore(self.path) as reopened:
             parser = CachedHouseParser(self.raw, reopened, CycleCache())
             monitor = HouseMonitor(parser, reopened, clock=lambda: NOW + MAX_AGE_SECONDS)
             await reopened.tracker('later', URL)
-            await reopened.save_scan('later', [], NOW)
+            await reopened.save_scan('later', [], NOW, created_at=CREATED)
             notify = AsyncMock(return_value=True)
-            await monitor.check('later', URL, notify)
+            await monitor.check('later', URL, notify, created_at=CREATED)
             notify.assert_not_awaited()
             self.assertEqual((await reopened.records('later'))['shared-1']['status'], 'ignored')
         self.raw.enrich.assert_awaited_once()
@@ -146,14 +150,14 @@ class CacheTests(unittest.IsolatedAsyncioTestCase):
         self.raw.enrich.side_effect = lambda items: items
         notify = AsyncMock(return_value=True)
         for tracker in ('a', 'b'):
-            await self.monitor.check(tracker, URL, notify)
+            await self.check(tracker, URL, notify)
         self.raw.enrich.assert_awaited_once()
         notify.assert_not_awaited()
         self.assertEqual(await self.store.publications(['shared-1']), {})
         self.new_cycle()
         self.raw.enrich.side_effect = enrich
         for tracker in ('a', 'b'):
-            await self.monitor.check(tracker, URL, notify)
+            await self.check(tracker, URL, notify)
         self.assertEqual(self.raw.enrich.await_count, 2)
         self.assertEqual(notify.await_count, 2)
 
@@ -165,7 +169,7 @@ class CacheTests(unittest.IsolatedAsyncioTestCase):
         notify = AsyncMock(return_value=True)
         for tracker in ('a', 'b'):
             await self.initialize(tracker)
-            await self.monitor.check(tracker, URL, notify)
+            await self.check(tracker, URL, notify)
             self.assertEqual((await self.store.records(tracker))['shared-1']['status'], 'ignored')
         notify.assert_not_awaited()
         self.raw.enrich.assert_awaited_once()
@@ -174,15 +178,15 @@ class CacheTests(unittest.IsolatedAsyncioTestCase):
         self.raw.fetch_listings.side_effect = [ParseError('page 8 failed'), [listing()]]
         notify = AsyncMock()
         with self.assertRaises(ParseError):
-            await self.monitor.check('a', URL, notify)
+            await self.check('a', URL, notify)
         self.assertFalse(await self.store.tracker('a', URL))
         self.assertEqual(self.cache.searches, {})
         with self.assertRaises(ParseError):
-            await self.monitor.check('b', URL, notify)
+            await self.check('b', URL, notify)
         self.assertFalse(await self.store.tracker('b', URL))
         self.raw.fetch_listings.assert_awaited_once()
         self.new_cycle()
-        await self.monitor.check('b', URL, notify)
+        await self.check('b', URL, notify, created_at=NOW)
         self.assertEqual(self.raw.fetch_listings.await_count, 2)
         notify.assert_not_awaited()
 

@@ -44,7 +44,13 @@ async def check_tracker(bot, repo, monitor, tracker, delivery=None):
 
     if not await repo.can_deliver(tracker['id']):
         return None
-    return await monitor.check(f"tg:{tracker['id']}", tracker['house_url'], authorized_send)
+    created_at = datetime.fromisoformat(tracker['created_at'])
+    if created_at.tzinfo is None or created_at.utcoffset() is None:
+        raise ValueError("Дата создания трекера должна содержать часовой пояс")
+    return await monitor.check(
+        f"tg:{tracker['id']}", tracker['house_url'], authorized_send,
+        created_at=created_at.timestamp(),
+    )
 
 
 async def check_loop(bot, repo, settings, playwright, health):

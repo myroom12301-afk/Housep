@@ -41,12 +41,15 @@ class Listing:
         """Conservative compatibility value for Lalaper's notification model."""
         return self.published_earliest
 
-    def is_fresh(self, now: float) -> bool:
+    def is_fresh(self, now: float, *, published_after: float | None = None) -> bool:
         if self.published_earliest is None or self.published_latest is None:
             return False
         return (
             self.published_earliest <= self.published_latest <= now
             and now - self.published_earliest <= MAX_AGE_SECONDS
+            # The whole publication interval must be strictly after creation.
+            # Rounded ages spanning the cutoff cannot prove eligibility.
+            and (published_after is None or self.published_earliest > published_after)
         )
 
     def to_dict(self) -> dict:

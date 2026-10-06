@@ -320,11 +320,11 @@ class ProductTests(unittest.IsolatedAsyncioTestCase):
         await self.paid_user()
         tracker_id = await self.repo.add_tracker(10, 'Flat', 'https://www.house.kg/snyat')
         tracker = await self.repo.get_tracker(tracker_id)
-        stamp = datetime.now(timezone.utc).timestamp()
-        def listing(identifier):
+        stamp = datetime.fromisoformat(tracker['created_at']).timestamp() + 3600
+        def listing(identifier, age=60):
             return Listing(id=identifier, url=f'https://www.house.kg/details/{identifier}', title='Flat',
-                published_earliest=stamp-3600, published_latest=stamp-3600, fetched_at=stamp)
-        parser = SimpleNamespace(fetch_listings=AsyncMock(return_value=[listing('base-1')]),
+                published_earliest=stamp-age, published_latest=stamp-age, fetched_at=stamp)
+        parser = SimpleNamespace(fetch_listings=AsyncMock(return_value=[listing('base-1', age=7200)]),
                                  enrich=AsyncMock(side_effect=lambda items: items))
         fake_bot = SimpleNamespace(send_message=AsyncMock())
         async with HouseStore(self.settings.db) as store:
@@ -347,6 +347,61 @@ class ProductTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result.notified, 1)
             fake_bot.send_message.assert_awaited_once()
             self.assertEqual(fake_bot.send_message.await_args.args[0], 10)
+
+    async def test_tracker_creation_from_database_survives_restart_and_resume(self):
+        await self.paid_user()
+        created = datetime(2026, 10, 5, 16, 0, tzinfo=timezone(timedelta(hours=6)))
+        with patch('db.queries.now', return_value=created.isoformat()):
+            tracker_id = await self.repo.add_tracker(10, 'Flat', 'https://www.house.kg/snyat')
+        tracker = await self.repo.get_tracker(tracker_id)
+        cutoff = created.timestamp()
+        stamp = cutoff + 600
+
+        def listing(identifier, posted):
+            return Listing(id=identifier, url=f'https://www.house.kg/details/{identifier}', title='Flat',
+                           published_earliest=posted, published_latest=posted, fetched_at=stamp)
+
+        parser = SimpleNamespace(
+            fetch_listings=AsyncMock(return_value=[
+                listing('before-creation', cutoff - 1), listing('first-new', cutoff + 60),
+            ]),
+            enrich=AsyncMock(side_effect=lambda items: items),
+        )
+        fake_bot = SimpleNamespace(send_message=AsyncMock())
+        async with HouseStore(self.settings.db) as store:
+            result = await check_tracker(fake_bot, self.repo, HouseMonitor(parser, store, clock=lambda: stamp), tracker)
+            self.assertTrue(result.initialized)
+            self.assertEqual(result.notified, 1)
+        await self.repo.change_tracker(tracker_id, 'pause', 10)
+        await self.repo.change_tracker(tracker_id, 'resume', 10)
+        tracker = await self.repo.get_tracker(tracker_id)
+        self.assertEqual(tracker['created_at'], created.isoformat())
+        stamp += 600
+        parser.fetch_listings.return_value = [
+            listing('first-new', cutoff + 60),
+            listing('new-before-restart', cutoff + 120),
+            listing('unseen-before-creation', cutoff - 60),
+        ]
+        async with HouseStore(self.settings.db) as store:
+            result = await check_tracker(fake_bot, self.repo, HouseMonitor(parser, store, clock=lambda: stamp), tracker)
+            self.assertFalse(result.initialized)
+            self.assertEqual((result.new_ids, result.notified), (2, 1))
+            records = await store.records(f'tg:{tracker_id}')
+            self.assertEqual(records['new-before-restart']['status'], 'sent')
+            self.assertEqual(records['unseen-before-creation']['status'], 'ignored')
+        self.assertEqual(fake_bot.send_message.await_count, 2)
+
+    async def test_invalid_or_timezone_free_tracker_creation_stops_scan(self):
+        await self.paid_user()
+        tracker_id = await self.repo.add_tracker(10, 'Flat', 'https://www.house.kg/snyat')
+        tracker = await self.repo.get_tracker(tracker_id)
+        monitor = SimpleNamespace(check=AsyncMock())
+        fake_bot = SimpleNamespace(send_message=AsyncMock())
+        for value in ('', 'invalid', '2026-10-05T10:00:00'):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                await check_tracker(fake_bot, self.repo, monitor, {**tracker, 'created_at': value})
+        monitor.check.assert_not_awaited()
+        fake_bot.send_message.assert_not_awaited()
 
     async def assert_cycle_wait(self, scan_duration, expected_delay):
         await self.paid_user()
