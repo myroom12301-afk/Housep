@@ -13,7 +13,7 @@ from housekg.browser import BrowserSession
 
 
 async def browser_session_check(playwright, directory, channel=None):
-    """Exercise real Chromium, JS, HTTP cache and persisted state offline."""
+    """Check default HTML-only traffic and optional full browsing offline."""
     requests = []
 
     async def respond(reader, writer):
@@ -30,6 +30,8 @@ async def browser_session_check(playwright, directory, channel=None):
             else:
                 content_type = 'text/html; charset=utf-8'
                 body = b'<title>HouseRadar Docker</title><link rel="stylesheet" href="/style.css"><h1 id="ready">Waiting</h1><script src="/app.js"></script>'
+                if path.startswith('/html-'):
+                    body += b'<img src="/photo.jpg"><iframe src="/embedded"></iframe><script>document.getElementById("ready").textContent="Executed"; fetch("/api");</script>'
             response = (f'HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n'
                         f'Content-Length: {len(body)}\r\nCache-Control: public, max-age=3600\r\n'
                         'Set-Cookie: smoke=preserved; Path=/; SameSite=Lax\r\nConnection: close\r\n\r\n')
@@ -47,9 +49,22 @@ async def browser_session_check(playwright, directory, channel=None):
     base = f'http://127.0.0.1:{server.sockets[0].getsockname()[1]}'
     state_path = Path(directory) / 'smoke.browser-state.json'
     try:
+        browser = await playwright.chromium.launch(headless=True, channel=channel)
+        session = BrowserSession(browser, state_path=Path(directory) / 'html.browser-state.json')
+        try:
+            for path in ('/html-first', '/html-second'):
+                async with session.page() as page:
+                    await page.goto(base + path)
+                    assert await page.locator('h1').inner_text() == 'Waiting', 'Default mode executed JavaScript'
+                assert not session.context.pages
+            assert [path for path, _ in requests] == ['/html-first', '/html-second'], 'Default mode fetched resources beyond HTML'
+            assert 'smoke=preserved' in requests[1][1], 'HTML mode lost cookies between tabs'
+        finally:
+            await session.close()
+            await browser.close()
         for paths in (('/first', '/second'), ('/restored',)):
             browser = await playwright.chromium.launch(headless=True, channel=channel)
-            session = BrowserSession(browser, state_path=state_path)
+            session = BrowserSession(browser, mode='browser', state_path=state_path)
             try:
                 for path in paths:
                     async with session.page() as page:
@@ -84,7 +99,7 @@ async def main():
             assert db.execute('SELECT id FROM smoke').fetchone() == (1,)
         async with async_playwright() as playwright:
             await browser_session_check(playwright, folder)
-    print('Container smoke check passed: Chromium JS/cache/session persistence and SQLite WAL work as app user.')
+    print('Container smoke check passed: HTML-only traffic, optional JS/cache, session persistence and SQLite WAL work as app user.')
 
 
 if __name__ == '__main__':

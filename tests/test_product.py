@@ -417,6 +417,7 @@ class ProductTests(unittest.IsolatedAsyncioTestCase):
                 await check_loop(SimpleNamespace(), self.repo, self.settings, playwright, SimpleNamespace(beat=lambda: None))
         self.assertEqual(len(sessions), 2)
         self.assertIs(sessions[0], sessions[1])
+        self.assertEqual(sessions[0].mode, "html")
         self.assertEqual(sessions[0].state_path, self.settings.browser_state)
         playwright.chromium.launch.assert_awaited_once()
         browser.close.assert_awaited_once()

@@ -33,7 +33,7 @@ class Settings:
     slot_price_6_7: int = 2000
     slot_price_8_10: int = 3000
     tg_proxy: str = field(default="", repr=False)
-    browser_mode: str = "browser"
+    browser_mode: str = "html"
     delay_min: float = 2
     delay_max: float = 5
 
@@ -73,7 +73,7 @@ def load_settings(env_file: Path = DEFAULT_ENV_FILE) -> Settings:
         raise ValueError("Лимит страниц, интервал и цены должны быть положительными")
     if not math.isfinite(delay_min) or not math.isfinite(delay_max) or not 0 <= delay_min <= delay_max:
         raise ValueError("Паузы House.kg: 0 <= HOUSE_DELAY_MIN_SECONDS <= HOUSE_DELAY_MAX_SECONDS")
-    browser_mode = values.get("HOUSE_BROWSER_MODE") or "browser"
+    browser_mode = values.get("HOUSE_BROWSER_MODE") or "html"
     if browser_mode not in {"browser", "html"}:
         raise ValueError("HOUSE_BROWSER_MODE: browser или html")
     channel = values.get("BROWSER_CHANNEL") or None

@@ -30,7 +30,7 @@ class BrowserSessionTests(unittest.IsolatedAsyncioTestCase):
             storage_state=AsyncMock(return_value=STATE),
         )
         self.browser = SimpleNamespace(new_context=AsyncMock(return_value=self.context))
-        self.session = BrowserSession(self.browser, state_path=self.path)
+        self.session = BrowserSession(self.browser, mode="browser", state_path=self.path)
         self.addAsyncCleanup(self.session.close)
 
     async def test_shared_session_preserves_state_across_tabs_and_restart(self):
@@ -49,13 +49,13 @@ class BrowserSessionTests(unittest.IsolatedAsyncioTestCase):
         await self.session.close()
         self.context.close.assert_awaited_once()
         self.assertEqual(json.loads(self.path.read_text(encoding="utf-8")), STATE)
-        restarted = BrowserSession(self.browser, state_path=self.path)
+        restarted = BrowserSession(self.browser, mode="browser", state_path=self.path)
         await restarted.get_context()
         self.assertEqual(self.browser.new_context.await_args.kwargs["storage_state"], STATE)
         await restarted.close()
 
-    async def test_html_mode_keeps_the_same_session_with_assets_blocked(self):
-        session = BrowserSession(self.browser, mode="html")
+    async def test_default_html_mode_keeps_the_same_session_with_assets_blocked(self):
+        session = BrowserSession(self.browser)
         await session.get_context()
         await session.get_context()
         self.context.route.assert_awaited_once()
@@ -120,7 +120,7 @@ class BrowsingTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_browsing_uses_previous_url_load_wait_scroll_and_bounded_delays(self):
         page = self.make_page()
-        session = BrowserSession(None)
+        session = BrowserSession(None, mode="browser")
         session.last_url = "https://www.house.kg/snyat?page=2"
         parser = HouseParser(None, session=session, delay=2, delay_max=5)
         with patch("housekg.parser.asyncio.sleep", new_callable=AsyncMock) as sleep, \
@@ -139,7 +139,7 @@ class BrowsingTests(unittest.IsolatedAsyncioTestCase):
         page = self.make_page()
         page.wait_for_load_state.side_effect = BrowserTimeout("Slow image")
         with patch("housekg.parser.asyncio.sleep", new_callable=AsyncMock):
-            await HouseParser(None, session=BrowserSession(None), delay=0)._html(page, URL)
+            await HouseParser(None, session=BrowserSession(None, mode="browser"), delay=0)._html(page, URL)
         page.goto.assert_awaited_once()
         page.content.assert_awaited_once()
 
@@ -147,14 +147,14 @@ class BrowsingTests(unittest.IsolatedAsyncioTestCase):
         for status in (403, 429):
             page = self.make_page(status)
             with self.subTest(status=status), self.assertRaises(SiteUnavailable):
-                await HouseParser(None, session=BrowserSession(None), delay=0)._html(page, URL)
+                await HouseParser(None, session=BrowserSession(None, mode="browser"), delay=0)._html(page, URL)
             page.goto.assert_awaited_once()
             page.wait_for_load_state.assert_not_awaited()
             page.mouse.wheel.assert_not_awaited()
             page.content.assert_not_awaited()
 
-    async def test_html_mode_avoids_browser_interactions(self):
+    async def test_default_html_mode_avoids_browser_interactions(self):
         page = self.make_page()
-        await HouseParser(None, session=BrowserSession(None, mode="html"), delay=0)._html(page, URL)
+        await HouseParser(None, session=BrowserSession(None), delay=0)._html(page, URL)
         page.mouse.wheel.assert_not_awaited()
         page.wait_for_load_state.assert_not_awaited()

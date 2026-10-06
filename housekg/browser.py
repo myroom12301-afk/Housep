@@ -21,7 +21,7 @@ async def html_only(route: Route):
 
 
 class BrowserSession:
-    def __init__(self, browser: Browser, *, mode: str = "browser", state_path: Path | None = None):
+    def __init__(self, browser: Browser, *, mode: str = "html", state_path: Path | None = None):
         if mode not in {"browser", "html"}:
             raise ValueError("Browser mode must be browser or html")
         self.browser = browser
@@ -95,7 +95,8 @@ class BrowserSession:
                 logger.warning("Не удалось закрыть вкладку House.kg")
             finally:
                 # Closing tabs stops background polling during the ten-minute
-                # interval; the context keeps cookies and its HTTP cache.
+                # interval; the context keeps cookies (and, in browser mode,
+                # its HTTP cache).
                 await self.save()
 
     async def close(self):
