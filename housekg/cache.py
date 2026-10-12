@@ -67,11 +67,7 @@ class CachedHouseParser:
         for item in listings:
             if item.id not in missing:
                 self.cycle.detail_hits += 1
-            if item.id in publications:
-                # Keep price, VIP, title and other mutable fields from today's
-                # search. Only the original publication date is persistent.
-                item = replace(item, **publications[item.id])
-            elif item.id in self.cycle.details:
+            if item.id in self.cycle.details:
                 detail = self.cycle.details[item.id]
                 item = replace(
                     item, published_text=detail.published_text,
@@ -81,5 +77,9 @@ class CachedHouseParser:
                     description=detail.description or item.description,
                     attributes=deepcopy(detail.attributes) | item.attributes,
                 )
+            if item.id in publications:
+                # Keep current search fields and details already fetched in
+                # this cycle; only the original date is shared persistently.
+                item = replace(item, **publications[item.id])
             result.append(item)
         return result

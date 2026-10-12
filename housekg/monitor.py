@@ -20,6 +20,7 @@ class ScanResult:
     new_ids: int
     initialized: bool
     notified: int
+    duplicates: int = 0
 
 
 class HouseMonitor:
@@ -50,6 +51,9 @@ class HouseMonitor:
                     item.published_latest = cached.published_latest
                     item.raised_text = cached.raised_text
                     item.attributes = cached.attributes | item.attributes
+                    # Search snippets must not replace a full description
+                    # used to recognize reposts at district-only addresses.
+                    item.description = cached.description or item.description
                 elif not record or self.clock() - record["first_seen"] <= MAX_AGE_SECONDS:
                     needs_details.append(item)
             # Retry unknown dates even if an ad left the eight search pages.
@@ -63,7 +67,9 @@ class HouseMonitor:
                     needs_details.append(item)
             for item in await self.parser.enrich(needs_details):
                 current[item.id] = item
-            await self.store.save_scan(tracker_id, list(current.values()), self.clock(), created_at=created_at)
+            duplicates = await self.store.save_scan(
+                tracker_id, list(current.values()), self.clock(), created_at=created_at,
+            )
 
             notified = 0
             for item in await self.store.pending(tracker_id):
@@ -80,4 +86,4 @@ class HouseMonitor:
                 if delivered:
                     await self.store.set_status(tracker_id, item.id, "sent")
                     notified += 1
-            return ScanResult(len(listings), new_ids, not initialized, notified)
+            return ScanResult(len(listings), new_ids, not initialized, notified, duplicates)

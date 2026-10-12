@@ -1,10 +1,15 @@
 import json
+import logging
 from pathlib import Path
 
 import aiosqlite
 
+from .duplicates import fingerprints
 from .models import Listing, MAX_AGE_SECONDS
 from .parser import search_url
+
+
+logger = logging.getLogger(__name__)
 
 
 class HouseStore:
@@ -41,6 +46,12 @@ class HouseStore:
                 published_text TEXT NOT NULL,
                 published_earliest REAL NOT NULL,
                 published_latest REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS house_fingerprints (
+                tracker_id TEXT NOT NULL REFERENCES house_trackers(id),
+                fingerprint TEXT NOT NULL,
+                ad_id TEXT NOT NULL,
+                PRIMARY KEY (tracker_id, fingerprint)
             );
         """)
         await self.connection.commit()
@@ -87,7 +98,7 @@ class HouseStore:
                     result[values.pop('ad_id')] = values
         return result
 
-    async def save_scan(self, tracker_id: str, items: list[Listing], now: float, *, created_at: float):
+    async def save_scan(self, tracker_id: str, items: list[Listing], now: float, *, created_at: float) -> int:
         """Commit the complete scan and initialization together, before sending."""
         await self.connection.execute("BEGIN IMMEDIATE")
         try:
@@ -102,6 +113,38 @@ class HouseStore:
                 (tracker_id, now - MAX_AGE_SECONDS),
             )
             existing = await self.records(tracker_id)
+            async with self.connection.execute(
+                "SELECT fingerprint, ad_id FROM house_fingerprints WHERE tracker_id = ?", (tracker_id,),
+            ) as cursor:
+                owners = {row["fingerprint"]: row["ad_id"] for row in await cursor.fetchall()}
+            additions = {}
+
+            def remember(item):
+                # Unknown/future publication dates cannot reserve a property
+                # and prevent a later, verifiable listing from being sent.
+                if (item.published_earliest is None or item.published_latest is None
+                        or not item.published_earliest <= item.published_latest <= now):
+                    return
+                keys = fingerprints(item)
+                owner = next((owners[key] for key in keys if key in owners), item.id)
+                for key in keys:
+                    if key not in owners:
+                        owners[key] = owner
+                        additions[key] = owner
+
+            # Backfill from existing SQLite payloads on upgrade, including
+            # ads no longer in the search. Prefer previously sent originals.
+            for record in sorted(existing.values(), key=lambda row: (
+                row["status"] != "sent", row["first_seen"], row["ad_id"],
+            )):
+                if record["status"] != "waiting":
+                    remember(Listing(**json.loads(record["payload"])))
+            # On the first scan an older original must suppress its fresh
+            # repost even if the site placed the repost before the original.
+            for item in sorted(items, key=lambda item: (
+                item.published_earliest if item.published_earliest is not None else float("inf"), item.id,
+            )):
+                remember(item)
             for item in items:
                 if (
                     item.published_earliest is not None
@@ -137,10 +180,30 @@ class HouseStore:
                         status = excluded.status
                 """, (tracker_id, item.id, now, item.fetched_at,
                       json.dumps(item.to_dict(), ensure_ascii=False), status))
+            await self.connection.executemany(
+                "INSERT INTO house_fingerprints (tracker_id, fingerprint, ad_id) VALUES (?, ?, ?)",
+                [(tracker_id, key, ad_id) for key, ad_id in additions.items()],
+            )
+            duplicates = 0
+            # Include pending deliveries from before the upgrade and ads
+            # that left the current search. Keep the representative pending
+            # on delivery failure; suppress only the other IDs in its group.
+            for item in await self.pending(tracker_id):
+                duplicate_of = next((owners[key] for key in fingerprints(item)
+                                     if key in owners and owners[key] != item.id), None)
+                if duplicate_of is not None:
+                    await self.connection.execute(
+                        "UPDATE house_seen_ads SET status = 'ignored' WHERE tracker_id = ? AND ad_id = ?",
+                        (tracker_id, item.id),
+                    )
+                    duplicates += 1
+                    logger.info("Трекер %s: дубликат по параметрам %s, исходное объявление %s",
+                                tracker_id, item.id, duplicate_of)
             await self.connection.execute(
                 "UPDATE house_trackers SET is_initialized = 1 WHERE id = ?", (tracker_id,)
             )
             await self.connection.commit()
+            return duplicates
         except BaseException:
             await self.connection.rollback()
             raise

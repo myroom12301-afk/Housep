@@ -207,7 +207,10 @@ class ExistingDatabaseTests(unittest.IsolatedAsyncioTestCase):
     async def test_existing_legacy_url_keeps_history_initialization_and_delivery_after_restart(self):
         old_url = URL + "?search=Urbis&page=1"
         known = parse_detail(fixture("detail_fresh"), parse_search(fixture("category"), URL, NOW)[0], NOW)
-        new = replace(known, id="new-123", url="https://www.house.kg/details/new-123")
+        repost = replace(known, id="copy-123", url="https://www.house.kg/details/copy-123")
+        new = replace(known, id="new-123", url="https://www.house.kg/details/new-123",
+                      title="3-комн. кв., 60 м², 5 этаж из 5",
+                      attributes={**known.attributes, "Этаж": "5 из 5"})
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "existing.db"
             async with HouseStore(path) as store:
@@ -222,19 +225,20 @@ class ExistingDatabaseTests(unittest.IsolatedAsyncioTestCase):
                 await store.set_status("existing", known.id, "sent")
             async with HouseStore(path) as store:
                 parser = SimpleNamespace(
-                    fetch_listings=AsyncMock(return_value=[known, new]),
+                    fetch_listings=AsyncMock(return_value=[known, repost, new]),
                     enrich=AsyncMock(side_effect=lambda items: items),
                 )
                 notify = AsyncMock(return_value=True)
                 monitor = HouseMonitor(parser, store, clock=lambda: NOW)
                 result = await monitor.check("existing", old_url, notify, created_at=known.published_earliest - 60)
                 self.assertFalse(result.initialized)
-                self.assertEqual((result.new_ids, result.notified), (1, 1))
+                self.assertEqual((result.new_ids, result.notified, result.duplicates), (2, 1, 1))
                 notify.assert_awaited_once()
                 self.assertEqual(notify.await_args.args[0].id, new.id)
                 records = await store.records("existing")
                 self.assertEqual(records[known.id]["first_seen"], NOW - 60)
                 self.assertEqual(records[known.id]["status"], "sent")
+                self.assertEqual(records[repost.id]["status"], "ignored")
                 self.assertTrue(await store.tracker("existing", URL + "?q=Urbis"))
                 async with store.connection.execute("SELECT url FROM house_trackers WHERE id = 'existing'") as cursor:
                     self.assertEqual((await cursor.fetchone())["url"], old_url)
