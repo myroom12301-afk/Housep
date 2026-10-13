@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1
 FROM python:3.14-slim-bookworm AS base
 
 ARG PLAYWRIGHT_VERSION=1.63.0
@@ -11,15 +12,24 @@ ENV PYTHONUNBUFFERED=1 \
 WORKDIR /app
 COPY pyproject.toml ./
 
-# Keep downloads cached when only application code changes.
-RUN python -c "import subprocess, sys, tomllib; deps = tomllib.load(open('pyproject.toml', 'rb'))['project']['dependencies']; subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--no-cache-dir', *deps, 'playwright==${PLAYWRIGHT_VERSION}', 'setuptools>=77'])" \
-    && python -m playwright install --with-deps chromium \
-    && rm -rf /var/lib/apt/lists/* \
-    && groupadd --gid 10001 app \
+# Keep completed installation steps when a later download fails. Cache mounts
+# also retain package downloads when a base-image update invalidates the layers.
+RUN --mount=type=cache,target=/root/.cache/pip \
+    python -c "import subprocess, sys, tomllib; deps = tomllib.load(open('pyproject.toml', 'rb'))['project']['dependencies']; subprocess.check_call([sys.executable, '-m', 'pip', 'install', *deps, 'playwright==${PLAYWRIGHT_VERSION}', 'setuptools>=77'])"
+
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    rm -f /etc/apt/apt.conf.d/docker-clean \
+    && python -m playwright install-deps chromium
+
+# The bot launches headless with no channel; full Chrome is never used.
+RUN python -m playwright install --only-shell chromium \
+    && chmod -R a+rX /opt/playwright
+
+RUN groupadd --gid 10001 app \
     && useradd --uid 10001 --gid app --create-home app \
     && mkdir -p /data /app/assets \
-    && chown app:app /data \
-    && chmod -R a+rX /opt/playwright
+    && chown app:app /data
 
 COPY bot ./bot
 COPY db ./db
